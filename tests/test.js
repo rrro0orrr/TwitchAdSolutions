@@ -577,6 +577,60 @@ function testReloadVideoTarget(source, label) {
     assertEq(adVideo.muted, true, label + 'an unmounted player never falls back to an ad video');
 }
 
+function testHiddenMonitorRecoveryGuards(source, label) {
+    const context = playbackContext(source);
+    const player = context.playerAndState.player;
+    let frameCount = 100;
+    let driftCorrections = 0;
+    context.DisablePostBreakWedge = false;
+    context.video.videoWidth = 1920;
+    context.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frameCount });
+    player.core.state = { path: 'https://usher.ttvnw.net/api/channel/hls/fixture.m3u8', position: 100, bufferedPosition: 110 };
+    player.isPaused = () => false;
+    player.getState = () => 'Playing';
+    player.getBufferDuration = () => 5;
+    context.playerBufferState.hasStreamStarted = true;
+    context.playerBufferState.position = 10;
+    context.playerBufferState.wedgeEvalsRemaining = 40;
+    context.playerBufferState.wedgeLastTime = 10;
+    context.playerBufferState.wedgeLastFrames = frameCount;
+    context.playerBufferState.wedgeEvidence = 0;
+    context.playerBufferState.wedgeHealthy = 0;
+    context.playerBufferState.wedgeActions = 0;
+    context.startDriftCorrection = () => { driftCorrections++; };
+    vm.runInContext(scriptFunction(source, 'monitorPlayerBuffering'), context);
+
+    context.document.hidden = true;
+    context.video.currentTime = 50;
+    context.playerBufferState.position = 10;
+    player.core.state.position = 100;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 0, label + 'hidden playback does not start position-jump drift correction');
+    assertEq(context.playerBufferState.positionBaselineStale, true, label + 'hidden drift sample marks the position baseline stale');
+    assertEq(context.playerBufferState.wedgeLastTime, -1, label + 'hidden playback clears the wedge time baseline');
+    assertEq(context.playerBufferState.wedgeLastFrames, -1, label + 'hidden playback clears the wedge frame baseline');
+    assertEq(context.playerBufferState.wedgeEvidence, 0, label + 'hidden playback does not accrue wedge evidence');
+
+    context.document.hidden = false;
+    context.video.currentTime = 60;
+    player.core.state.position = 200;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 0, label + 'first visible sample cannot turn hidden position growth into drift');
+    assertEq(context.playerBufferState.wedgeLastTime, 60, label + 'first visible sample establishes a fresh wedge baseline');
+    assertEq(context.playerBufferState.wedgeEvidence, 0, label + 'first visible sample does not count hidden frame throttling as wedge evidence');
+
+    context.video.currentTime = 70;
+    player.core.state.position = 210;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 1, label + 'visible position jump detection resumes after refreshing the baseline');
+
+    context.document.hidden = true;
+    context.document.pictureInPictureElement = context.video;
+    context.video.currentTime = 80;
+    context.monitorPlayerBuffering();
+    assertEq(context.playerBufferState.wedgeEvidence, 2, label + 'PiP continues wedge monitoring while the document is hidden');
+}
+
 async function testPlaybackRegressions() {
     console.log('--- Playback regressions (script source) ---');
     const scriptPaths = [
@@ -744,6 +798,8 @@ async function testPlaybackRegressions() {
         overriddenMonitorContext.monitorPlayerBuffering();
         assertEq(overriddenMonitorContext.timers.values().next().value.delay, overriddenMonitorContext.PlayerBufferingDelay * 3,
             label + 'background polling backoff reads the native visibility getter under an extension override');
+
+        if (scriptPath.startsWith('vaft/')) testHiddenMonitorRecoveryGuards(source, label);
 
         const pauseContext = playbackContext(source);
         pauseContext.DisableBackgroundResume = true;
