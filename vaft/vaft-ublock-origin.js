@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 134;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 136;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2239,6 +2239,7 @@ twitch-videoad.js text/javascript
         channelName: null,
         hasStreamStarted: false,
         position: 0,
+        positionBaselineStale: false,
         bufferedPosition: 0,
         bufferDuration: 0,
         numSame: 0,
@@ -2311,7 +2312,7 @@ twitch-videoad.js text/javascript
         video.__tasIntentHooked = true;
         const activeVideo = () => getPlayerAndState()?.player?.getHTMLVideoElement?.() === video;
         video.addEventListener('pause', () => {
-            if (!activeVideo() || document.hidden) return;
+            if (!activeVideo() || isDocumentHidden()) return;
             const recentInput = (playerBufferState.pauseInputAt > 0
                 && Date.now() - playerBufferState.pauseInputAt <= 1500)
                 || (playerBufferState.userPauseIntent && playerBufferState.pauseIntentVideo === video && playerBufferState.pauseIntentSource === 'input');
@@ -2411,7 +2412,7 @@ twitch-videoad.js text/javascript
         try {
             const w = backgroundFreezeState;
             const reset = () => { w.frozenSince = 0; w.video = null; };
-            if (!document.hidden || document.pictureInPictureElement || playerBufferState.inAdBreak) { reset(); return; }
+            if (!isDocumentHidden() || document.pictureInPictureElement || playerBufferState.inAdBreak) { reset(); return; }
             const current = getPlayerAndState();
             const video = current?.player?.getHTMLVideoElement?.();
             if (!video || video.ended || current.state?.props?.content?.type !== 'live'
@@ -2452,6 +2453,17 @@ twitch-videoad.js text/javascript
         } catch {
             setInterval(checkBackgroundFreeze, 2000);
         }
+    }
+    function isDocumentHidden() {
+        if (typeof document === 'undefined') return false;
+        try {
+            const prototype = typeof Document === 'undefined' ? null : Document.prototype;
+            const hiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'hidden')?.get;
+            if (hiddenGetter) return hiddenGetter.call(document) === true;
+            const webkitHiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'webkitHidden')?.get;
+            if (webkitHiddenGetter) return webkitHiddenGetter.call(document) === true;
+        } catch {}
+        return document.hidden === true || document.webkitHidden === true;
     }
     // Poll the player state to detect and fix buffering caused by ad stream switching
     function monitorPlayerBuffering() {
@@ -2619,7 +2631,12 @@ twitch-videoad.js text/javascript
                         // operates on currentTime which is already at live edge. Rate-limit collapses the spam to a
                         // single drift attempt per 30s window, leaving real-drift paths (buffer-gap seek, post-reload)
                         // unaffected since they call startDriftCorrection() directly without going through this detector.
-                        if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
+                        if (isDocumentHidden()) {
+                            playerBufferState.positionBaselineStale = true;
+                        } else if (playerBufferState.positionBaselineStale) {
+                            // Ignore the first visible tick so the hidden interval cannot look like drift.
+                            playerBufferState.positionBaselineStale = false;
+                        } else if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
                             console.log('[AD DEBUG] Position jumped ' + (position - playerBufferState.position).toFixed(1) + 's — starting drift correction');
                             startDriftCorrection(player.getHTMLVideoElement?.());
                             playerBufferState.lastDriftStartedAt = Date.now();
@@ -2685,7 +2702,13 @@ twitch-videoad.js text/javascript
                 playerBufferState.wedgeActions = 0;
             }
             playerBufferState.wedgePrevInAdBreak = wedgeInAd;
-            if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
+            const wedgeHidden = isDocumentHidden() && !document.pictureInPictureElement;
+            if (wedgeHidden) {
+                // Hidden background playback may stop decoding frames while audio advances.
+                // Reset the baseline so returning to the tab does not create false evidence.
+                playerBufferState.wedgeLastTime = -1;
+                playerBufferState.wedgeLastFrames = -1;
+            } else if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
                 && !playerBufferState.userPauseIntent && playerForMonitoringBuffering
                 && playerForMonitoringBuffering.state?.props?.content?.type === 'live') {
                 try {
@@ -2917,7 +2940,7 @@ twitch-videoad.js text/javascript
         if (typeof document !== 'undefined' && !monitorPlayerBuffering.visibilityHooked) {
             monitorPlayerBuffering.visibilityHooked = true;
             document.addEventListener('visibilitychange', () => {
-                if (!document.hidden) {
+                if (!isDocumentHidden()) {
                     clearTimeout(monitorPlayerBuffering.timeoutId);
                     monitorPlayerBuffering.timeoutId = setTimeout(monitorPlayerBuffering, 100);
                 }
@@ -2934,7 +2957,7 @@ twitch-videoad.js text/javascript
         // already slowed by browser timer clamping; the 3x backoff compounds the "stuck loading until refocus"
         // stall some users hit when a break starts on a backgrounded tab (issue #129). Workaround, not a full fix:
         // background media deprioritization is browser-level. Negligible cost — only polls faster while hidden + in-break.
-        const shouldThrottle = typeof document !== 'undefined' && document.hidden && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
+        const shouldThrottle = typeof document !== 'undefined' && isDocumentHidden() && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
         rescheduleDelay = shouldThrottle ? PlayerBufferingDelay * 3 : PlayerBufferingDelay;
         } finally {
             monitorPlayerBuffering.timeoutId = setTimeout(monitorPlayerBuffering, rescheduleDelay);
@@ -4161,7 +4184,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.49');
+        initializeTASControls('vaft', '68.5.51');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -4179,7 +4202,7 @@ twitch-videoad.js text/javascript
                 wasVideoPlaying = false;
                 return;
             }
-            if (document.hidden) {
+            if (isDocumentHidden()) {
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }

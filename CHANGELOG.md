@@ -1,5 +1,15 @@
+## 2026-12-01 — vaft 68.5.51
+
+- Prevent background tabs from triggering false live-edge drift correction or post-break video-wedge recovery. Hidden playback can advance the player clock while frame decoding is throttled; the monitors now pause or discard stale baselines while hidden and ignore the first visible drift sample. Picture-in-Picture continues to use wedge monitoring.
+- Reuse the native document-visibility reader for this guard, including when an extension shadows `document.hidden`.
+- Also fixes issue #245's FFZ visibility override interaction across focus recovery and hidden-tab polling, with regression coverage for an instance-level visibility override.
+- The FFZ-related fixes are preventive hardening; the reporter's exact playback failure was not reproduced in this repo.
+
 ## Unreleased
 
+- Read the native `Document.prototype.hidden` getter in vaft and video-swap-new. FFZ can shadow `document.hidden` on the page instance, which made tab-focus recovery, visibility wakeups, and vaft's hidden-tab polling backoff use the extension's value instead of the browser's. Keep the direct property read only as a compatibility fallback when the native getter is unavailable.
+- Evidence classification: synthetic edge case / preventive hardening. Regression coverage shadows the instance property with a false getter while the native prototype getter tracks visibility; it verifies resume-on-focus and vaft polling backoff. Not reproduced live.
+- Versions: vaft 68.5.51 (internal 136); video-swap-new 1.96 (internal 64).
 - Match CSAI ad-server requests by parsed hostname in video-swap-new (1.95) and strip (1.13), as vaft already does. The fetch and XHR hooks logged a request as CSAI when `edge.ads.twitch.tv` appeared anywhere in the URL, including the query string; they now require the exact host. Logging only: neither script blocks these requests.
 - Evidence classification: preventive hardening (same pattern as CodeQL alerts #5-#8 in vaft). No behaviour change for real ad-server requests.
 - Versions: video-swap-new 1.95 (internal 63), strip 1.13 (internal 30).

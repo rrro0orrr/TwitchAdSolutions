@@ -475,21 +475,29 @@ function playbackContext(source) {
         play() { this.plays++; this.paused = false; return Promise.resolve(); }
     };
     const storage = new Map();
+    function TestDocument() {}
+    Object.defineProperty(TestDocument.prototype, 'hidden', {
+        configurable: true,
+        get() { return this.__nativeHidden === true; },
+        set(value) { this.__nativeHidden = value === true; }
+    });
+    const document = Object.assign(Object.create(TestDocument.prototype), {
+        __nativeHidden: false,
+        pictureInPictureElement: null,
+        getElementById: () => null,
+        addEventListener(name, listener) {
+            if (!listeners.has(name)) listeners.set(name, []);
+            listeners.get(name).push(listener);
+        }
+    });
     const context = vm.createContext({
         console: { log() {}, error(message) { throw new Error(message); } },
-        Response, Headers, AbortController, ReadableStream, DOMException, URL,
+        Response, Headers, AbortController, ReadableStream, DOMException, URL, Document: TestDocument,
         window: { location: { href: 'https://www.twitch.tv/fixture' } },
         timers, listeners, video,
         setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
         clearTimeout(id) { timers.delete(id); },
-        document: {
-            hidden: false, pictureInPictureElement: null,
-            getElementById: () => null,
-            addEventListener(name, listener) {
-                if (!listeners.has(name)) listeners.set(name, []);
-                listeners.get(name).push(listener);
-            }
-        },
+        document,
         localStorage: {
             getItem: key => storage.get(key) ?? null,
             setItem: (key, value) => storage.set(key, value)
@@ -502,6 +510,9 @@ function playbackContext(source) {
         initializeTASControls() {}, recordTASDiagnostic() {},
         isActivelyStrippingAds: false, playerForMonitoringBuffering: null
     });
+    if (source.includes('function isDocumentHidden(')) {
+        vm.runInContext(scriptFunction(source, 'isDocumentHidden'), context);
+    }
     vm.runInContext(scriptFunction(source, 'declareOptions') + '; declareOptions(globalThis);', context);
     const bufferState = /const playerBufferState = (\{[\s\S]*?\n    \});/.exec(source);
     context.playerBufferState = bufferState ? vm.runInContext('(' + bufferState[1] + ')', context) : {};
@@ -566,6 +577,60 @@ function testReloadVideoTarget(source, label) {
     assertEq(adVideo.muted, true, label + 'an unmounted player never falls back to an ad video');
 }
 
+function testHiddenMonitorRecoveryGuards(source, label) {
+    const context = playbackContext(source);
+    const player = context.playerAndState.player;
+    let frameCount = 100;
+    let driftCorrections = 0;
+    context.DisablePostBreakWedge = false;
+    context.video.videoWidth = 1920;
+    context.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frameCount });
+    player.core.state = { path: 'https://usher.ttvnw.net/api/channel/hls/fixture.m3u8', position: 100, bufferedPosition: 110 };
+    player.isPaused = () => false;
+    player.getState = () => 'Playing';
+    player.getBufferDuration = () => 5;
+    context.playerBufferState.hasStreamStarted = true;
+    context.playerBufferState.position = 10;
+    context.playerBufferState.wedgeEvalsRemaining = 40;
+    context.playerBufferState.wedgeLastTime = 10;
+    context.playerBufferState.wedgeLastFrames = frameCount;
+    context.playerBufferState.wedgeEvidence = 0;
+    context.playerBufferState.wedgeHealthy = 0;
+    context.playerBufferState.wedgeActions = 0;
+    context.startDriftCorrection = () => { driftCorrections++; };
+    vm.runInContext(scriptFunction(source, 'monitorPlayerBuffering'), context);
+
+    context.document.hidden = true;
+    context.video.currentTime = 50;
+    context.playerBufferState.position = 10;
+    player.core.state.position = 100;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 0, label + 'hidden playback does not start position-jump drift correction');
+    assertEq(context.playerBufferState.positionBaselineStale, true, label + 'hidden drift sample marks the position baseline stale');
+    assertEq(context.playerBufferState.wedgeLastTime, -1, label + 'hidden playback clears the wedge time baseline');
+    assertEq(context.playerBufferState.wedgeLastFrames, -1, label + 'hidden playback clears the wedge frame baseline');
+    assertEq(context.playerBufferState.wedgeEvidence, 0, label + 'hidden playback does not accrue wedge evidence');
+
+    context.document.hidden = false;
+    context.video.currentTime = 60;
+    player.core.state.position = 200;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 0, label + 'first visible sample cannot turn hidden position growth into drift');
+    assertEq(context.playerBufferState.wedgeLastTime, 60, label + 'first visible sample establishes a fresh wedge baseline');
+    assertEq(context.playerBufferState.wedgeEvidence, 0, label + 'first visible sample does not count hidden frame throttling as wedge evidence');
+
+    context.video.currentTime = 70;
+    player.core.state.position = 210;
+    context.monitorPlayerBuffering();
+    assertEq(driftCorrections, 1, label + 'visible position jump detection resumes after refreshing the baseline');
+
+    context.document.hidden = true;
+    context.document.pictureInPictureElement = context.video;
+    context.video.currentTime = 80;
+    context.monitorPlayerBuffering();
+    assertEq(context.playerBufferState.wedgeEvidence, 2, label + 'PiP continues wedge monitoring while the document is hidden');
+}
+
 async function testPlaybackRegressions() {
     console.log('--- Playback regressions (script source) ---');
     const scriptPaths = [
@@ -617,6 +682,21 @@ async function testPlaybackRegressions() {
         context.playerAndState.state.props.content.type = 'live';
         focus();
         assertEq(context.video.plays, 1, label + 'stale focus does not resume a different stream');
+
+        const ffzContext = playbackContext(source);
+        Object.defineProperty(ffzContext.document, 'hidden', {
+            configurable: true,
+            get() { return false; }
+        });
+        vm.runInContext(scriptFunction(source, 'onContentLoaded') + '; onContentLoaded();', ffzContext);
+        const ffzVisibilityChange = ffzContext.listeners.get('visibilitychange')[0];
+        ffzContext.document.__nativeHidden = true;
+        ffzVisibilityChange();
+        ffzContext.video.paused = true;
+        ffzContext.document.__nativeHidden = false;
+        ffzVisibilityChange();
+        assertEq(ffzContext.document.hidden, false, label + 'test override keeps the exposed visibility getter false');
+        assertEq(ffzContext.video.plays, 1, label + 'focus recovery reads the native visibility getter under an extension override');
 
         if (!scriptPath.startsWith('vaft/')) continue;
         const templateStart = source.indexOf('const newBlobStr = `') + 'const newBlobStr = '.length;
@@ -707,6 +787,19 @@ async function testPlaybackRegressions() {
         monitorContext.playerBufferState.inAdBreak = true;
         monitorContext.monitorPlayerBuffering();
         assertEq(monitorContext.timers.values().next().value.delay, monitorContext.PlayerBufferingDelay, label + 'hidden ad breaks retain normal polling');
+
+        const overriddenMonitorContext = playbackContext(source);
+        Object.defineProperty(overriddenMonitorContext.document, 'hidden', {
+            configurable: true,
+            get() { return false; }
+        });
+        overriddenMonitorContext.document.__nativeHidden = true;
+        vm.runInContext(scriptFunction(source, 'monitorPlayerBuffering'), overriddenMonitorContext);
+        overriddenMonitorContext.monitorPlayerBuffering();
+        assertEq(overriddenMonitorContext.timers.values().next().value.delay, overriddenMonitorContext.PlayerBufferingDelay * 3,
+            label + 'background polling backoff reads the native visibility getter under an extension override');
+
+        if (scriptPath.startsWith('vaft/')) testHiddenMonitorRecoveryGuards(source, label);
 
         const pauseContext = playbackContext(source);
         pauseContext.DisableBackgroundResume = true;
