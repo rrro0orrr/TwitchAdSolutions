@@ -9,7 +9,7 @@
 
 - Read the native `Document.prototype.hidden` getter in vaft and video-swap-new. FFZ can shadow `document.hidden` on the page instance, which made tab-focus recovery, visibility wakeups, and vaft's hidden-tab polling backoff use the extension's value instead of the browser's. Keep the direct property read only as a compatibility fallback when the native getter is unavailable.
 - Evidence classification: synthetic edge case / preventive hardening. Regression coverage shadows the instance property with a false getter while the native prototype getter tracks visibility; it verifies resume-on-focus and vaft polling backoff. Not reproduced live.
-- Versions: vaft 68.5.50 (internal 135); video-swap-new 1.96 (internal 64).
+- Versions: vaft 68.5.51 (internal 136); video-swap-new 1.96 (internal 64).
 - Match CSAI ad-server requests by parsed hostname in video-swap-new (1.95) and strip (1.13), as vaft already does. The fetch and XHR hooks logged a request as CSAI when `edge.ads.twitch.tv` appeared anywhere in the URL, including the query string; they now require the exact host. Logging only: neither script blocks these requests.
 - Evidence classification: preventive hardening (same pattern as CodeQL alerts #5-#8 in vaft). No behaviour change for real ad-server requests.
 - Versions: video-swap-new 1.95 (internal 63), strip 1.13 (internal 30).
