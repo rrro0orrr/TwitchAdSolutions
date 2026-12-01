@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      1.95
+// @version      1.96
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 63;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 64;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'userscript';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1371,6 +1371,17 @@
         }
         setTimeout(monitorLiveStatus, 1000);
     }
+    function isDocumentHidden() {
+        if (typeof document === 'undefined') return false;
+        try {
+            const prototype = typeof Document === 'undefined' ? null : Document.prototype;
+            const hiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'hidden')?.get;
+            if (hiddenGetter) return hiddenGetter.call(document) === true;
+            const webkitHiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'webkitHidden')?.get;
+            if (webkitHiddenGetter) return webkitHiddenGetter.call(document) === true;
+        } catch {}
+        return document.hidden === true || document.webkitHidden === true;
+    }
     function getPlayerAndState() {
         function findReactNode(root, constraint) {
             if (root.stateNode && constraint(root.stateNode)) {
@@ -2013,7 +2024,7 @@
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.95');
+        initializeTASControls('video-swap-new', '1.96');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -2031,7 +2042,7 @@
                 wasVideoPlaying = false;
                 return;
             }
-            if (document.hidden) {
+            if (isDocumentHidden()) {
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }

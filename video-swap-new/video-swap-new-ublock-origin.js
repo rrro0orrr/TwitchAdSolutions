@@ -36,7 +36,7 @@ twitch-videoad.js text/javascript
             return;
         }
     }
-    const ourTwitchAdSolutionsVersion = 63;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 64;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1351,6 +1351,17 @@ twitch-videoad.js text/javascript
         }
         setTimeout(monitorLiveStatus, 1000);
     }
+    function isDocumentHidden() {
+        if (typeof document === 'undefined') return false;
+        try {
+            const prototype = typeof Document === 'undefined' ? null : Document.prototype;
+            const hiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'hidden')?.get;
+            if (hiddenGetter) return hiddenGetter.call(document) === true;
+            const webkitHiddenGetter = prototype && Object.getOwnPropertyDescriptor(prototype, 'webkitHidden')?.get;
+            if (webkitHiddenGetter) return webkitHiddenGetter.call(document) === true;
+        } catch {}
+        return document.hidden === true || document.webkitHidden === true;
+    }
     function getPlayerAndState() {
         function findReactNode(root, constraint) {
             if (root.stateNode && constraint(root.stateNode)) {
@@ -1993,7 +2004,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.95');
+        initializeTASControls('video-swap-new', '1.96');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -2011,7 +2022,7 @@ twitch-videoad.js text/javascript
                 wasVideoPlaying = false;
                 return;
             }
-            if (document.hidden) {
+            if (isDocumentHidden()) {
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }

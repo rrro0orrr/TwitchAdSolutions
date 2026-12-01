@@ -475,21 +475,29 @@ function playbackContext(source) {
         play() { this.plays++; this.paused = false; return Promise.resolve(); }
     };
     const storage = new Map();
+    function TestDocument() {}
+    Object.defineProperty(TestDocument.prototype, 'hidden', {
+        configurable: true,
+        get() { return this.__nativeHidden === true; },
+        set(value) { this.__nativeHidden = value === true; }
+    });
+    const document = Object.assign(Object.create(TestDocument.prototype), {
+        __nativeHidden: false,
+        pictureInPictureElement: null,
+        getElementById: () => null,
+        addEventListener(name, listener) {
+            if (!listeners.has(name)) listeners.set(name, []);
+            listeners.get(name).push(listener);
+        }
+    });
     const context = vm.createContext({
         console: { log() {}, error(message) { throw new Error(message); } },
-        Response, Headers, AbortController, ReadableStream, DOMException, URL,
+        Response, Headers, AbortController, ReadableStream, DOMException, URL, Document: TestDocument,
         window: { location: { href: 'https://www.twitch.tv/fixture' } },
         timers, listeners, video,
         setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
         clearTimeout(id) { timers.delete(id); },
-        document: {
-            hidden: false, pictureInPictureElement: null,
-            getElementById: () => null,
-            addEventListener(name, listener) {
-                if (!listeners.has(name)) listeners.set(name, []);
-                listeners.get(name).push(listener);
-            }
-        },
+        document,
         localStorage: {
             getItem: key => storage.get(key) ?? null,
             setItem: (key, value) => storage.set(key, value)
@@ -502,6 +510,9 @@ function playbackContext(source) {
         initializeTASControls() {}, recordTASDiagnostic() {},
         isActivelyStrippingAds: false, playerForMonitoringBuffering: null
     });
+    if (source.includes('function isDocumentHidden(')) {
+        vm.runInContext(scriptFunction(source, 'isDocumentHidden'), context);
+    }
     vm.runInContext(scriptFunction(source, 'declareOptions') + '; declareOptions(globalThis);', context);
     const bufferState = /const playerBufferState = (\{[\s\S]*?\n    \});/.exec(source);
     context.playerBufferState = bufferState ? vm.runInContext('(' + bufferState[1] + ')', context) : {};
@@ -618,6 +629,21 @@ async function testPlaybackRegressions() {
         focus();
         assertEq(context.video.plays, 1, label + 'stale focus does not resume a different stream');
 
+        const ffzContext = playbackContext(source);
+        Object.defineProperty(ffzContext.document, 'hidden', {
+            configurable: true,
+            get() { return false; }
+        });
+        vm.runInContext(scriptFunction(source, 'onContentLoaded') + '; onContentLoaded();', ffzContext);
+        const ffzVisibilityChange = ffzContext.listeners.get('visibilitychange')[0];
+        ffzContext.document.__nativeHidden = true;
+        ffzVisibilityChange();
+        ffzContext.video.paused = true;
+        ffzContext.document.__nativeHidden = false;
+        ffzVisibilityChange();
+        assertEq(ffzContext.document.hidden, false, label + 'test override keeps the exposed visibility getter false');
+        assertEq(ffzContext.video.plays, 1, label + 'focus recovery reads the native visibility getter under an extension override');
+
         if (!scriptPath.startsWith('vaft/')) continue;
         const templateStart = source.indexOf('const newBlobStr = `') + 'const newBlobStr = '.length;
         const workerTemplate = source.slice(templateStart, source.indexOf('`;', templateStart) + 1);
@@ -707,6 +733,17 @@ async function testPlaybackRegressions() {
         monitorContext.playerBufferState.inAdBreak = true;
         monitorContext.monitorPlayerBuffering();
         assertEq(monitorContext.timers.values().next().value.delay, monitorContext.PlayerBufferingDelay, label + 'hidden ad breaks retain normal polling');
+
+        const overriddenMonitorContext = playbackContext(source);
+        Object.defineProperty(overriddenMonitorContext.document, 'hidden', {
+            configurable: true,
+            get() { return false; }
+        });
+        overriddenMonitorContext.document.__nativeHidden = true;
+        vm.runInContext(scriptFunction(source, 'monitorPlayerBuffering'), overriddenMonitorContext);
+        overriddenMonitorContext.monitorPlayerBuffering();
+        assertEq(overriddenMonitorContext.timers.values().next().value.delay, overriddenMonitorContext.PlayerBufferingDelay * 3,
+            label + 'background polling backoff reads the native visibility getter under an extension override');
 
         const pauseContext = playbackContext(source);
         pauseContext.DisableBackgroundResume = true;
