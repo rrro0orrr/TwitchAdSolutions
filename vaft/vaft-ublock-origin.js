@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 136;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 137;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -70,6 +70,8 @@ twitch-videoad.js text/javascript
         scope.BackupSearchTimeout = 8000;
         scope.BackupRetryDelay = 3000;
         scope.BackupPlayerTypes = [
+            // Twitch GQL observed a clean 'site-PS4' token when web candidates failed.
+            'site-PS4',
             // Order matters: first clean type wins. 'embed' moved to end — field-observed
             // Twitch returns GQL 'server error' for streamPlaybackAccessToken on embed when
             // requested from twitch.tv origin, wasting ~200-400ms per break as first-try.
@@ -82,6 +84,7 @@ twitch-videoad.js text/javascript
             // in an endless loading circle after the CSAI-only path releases the backup —
             // autoplay variants don't transition cleanly back to main stream variants.
         ];
+        scope.PrerollOnlyBackupPlayerTypes = ['site-PS4'];
         scope.FallbackPlayerType = 'site';// was 'embed' — site is more reliable when all Source types end up ad-laden
         scope.ForceAccessTokenPlayerType = 'popout';
         scope.PreferLowQualityBackup = true;// Hybrid safety net for SSAI-heavy breaks: sticky escape hatch (fires after ~8s stuck in all-stripped state) + autoplay (360p) as last-resort backup when all Source types are ad-laden. Default on; set twitchAdSolutions_preferLowQualityBackup=false to disable.
@@ -390,6 +393,7 @@ twitch-videoad.js text/javascript
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
                     ${fetchPlaylist.toString()}
+                    ${parseBackupCandidate.toString()}
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
@@ -1583,6 +1587,12 @@ twitch-videoad.js text/javascript
             // autoplay only kicks in when they're all ad-laden. Keeps Source quality when
             // available while guaranteeing a clean backup for heavy SSAI breaks.
             const playerTypesToTry = PreferLowQualityBackup ? [...BackupPlayerTypes, 'autoplay'] : [...BackupPlayerTypes];
+            // Platform-specific experimental candidates are limited to preroll recovery.
+            if (streamInfo.IsMidroll && PrerollOnlyBackupPlayerTypes) {
+                for (let i = playerTypesToTry.length - 1; i >= 0; i--) {
+                    if (PrerollOnlyBackupPlayerTypes.includes(playerTypesToTry[i])) playerTypesToTry.splice(i, 1);
+                }
+            }
             if (streamInfo.PinnedBackupPlayerType) {
                 const pinnedIndex = playerTypesToTry.indexOf(streamInfo.PinnedBackupPlayerType);
                 if (pinnedIndex > 0) {
@@ -1707,6 +1717,8 @@ twitch-videoad.js text/javascript
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', spat.signature);
                                 urlInfo.searchParams.set('token', spat.value);
+                                const usherCandidate = parseBackupCandidate(playerType);
+                                if (usherCandidate.hasPlatformSuffix) urlInfo.searchParams.set('player_type', usherCandidate.playerType);
                                 const encodingsM3u8Response = await fetchPlaylist(urlInfo.href, realFetch, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()));
                                 if (encodingsM3u8Response) {
                                     encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8Response;
@@ -2124,8 +2136,24 @@ twitch-videoad.js text/javascript
                 return [key, Number.isNaN(num) ? value.startsWith('"') ? JSON.parse(value) : value : num];
             }));
     }
+    // Split an optional platform suffix from a GQL candidate (for example site-PS4).
+    function parseBackupCandidate(candidate) {
+        const raw = String(candidate || '');
+        let playerType = raw;
+        let platform = raw === 'autoplay' ? 'android' : 'web';
+        const dash = raw.lastIndexOf('-');
+        if (dash > 0) {
+            const suffix = raw.slice(dash + 1).toLowerCase();
+            if (['ps4', 'ps5', 'android', 'ios', 'web'].includes(suffix)) {
+                platform = suffix;
+                playerType = raw.slice(0, dash);
+            }
+        }
+        return { playerType, platform, hasPlatformSuffix: playerType !== raw };
+    }
     // Request a playback access token from Twitch GQL using the given player type
     function getAccessToken(channelName, playerType, timeout) {
+        const candidate = parseBackupCandidate(playerType);
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -2133,8 +2161,8 @@ twitch-videoad.js text/javascript
                 login: channelName,
                 isVod: false,
                 vodID: "",
-                playerType: playerType,
-                platform: playerType == 'autoplay' ? 'android' : 'web'
+                playerType: candidate.playerType,
+                platform: candidate.platform
             },
             extensions: {
                 persistedQuery: {
@@ -4195,6 +4223,20 @@ twitch-videoad.js text/javascript
         // enough to keep playback alive across hidden→visible transitions during ads.
         // Sync'd with TTV-AB v6.5.0.
         let wasVideoPlaying = false;
+        let hiddenPauseInputVideo = null;
+        const noteHiddenPauseInput = event => {
+            if (!event.isTrusted || !isDocumentHidden()) return;
+            const code = event.code;
+            const isMediaPause = code === 'MediaPause' || code === 'MediaPlayPause';
+            const target = event.composedPath?.()[0] || event.target;
+            const isPlayerPauseKey = (code === 'Space' || code === 'KeyK') &&
+                (target?.tagName === 'VIDEO' || target?.closest?.('[data-a-target="player-play-pause-button"], [data-test-selector="player-play-pause-button"]'));
+            if (!isMediaPause && !isPlayerPauseKey) return;
+            const current = getPlayerAndState();
+            const video = current?.player?.getHTMLVideoElement?.();
+            if (video && current?.state?.props?.content?.type === 'live') hiddenPauseInputVideo = video;
+        };
+        document.addEventListener('keydown', noteHiddenPauseInput, true);
         const visibilityChange = () => {
             const playerAndState = getPlayerAndState();
             const video = playerAndState?.player?.getHTMLVideoElement?.();
@@ -4203,16 +4245,19 @@ twitch-videoad.js text/javascript
                 return;
             }
             if (isDocumentHidden()) {
+                hiddenPauseInputVideo = null;
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }
             if (!playerBufferState.hasStreamStarted) {
                 playerBufferState.hasStreamStarted = true;
             }
-            if (wasVideoPlaying && !playerBufferState.userPauseIntent && !video.ended && video.paused) {
+            const userPausedWhileHidden = hiddenPauseInputVideo === video;
+            if (wasVideoPlaying && !userPausedWhileHidden && !playerBufferState.userPauseIntent && !video.ended && video.paused) {
                 video.play()?.catch?.(() => {});
             }
             wasVideoPlaying = false;
+            hiddenPauseInputVideo = null;
         };
         document.addEventListener('visibilitychange', visibilityChange);
         // Hooks for preserving volume / resolution

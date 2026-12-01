@@ -36,7 +36,7 @@ twitch-videoad.js text/javascript
             return;
         }
     }
-    const ourTwitchAdSolutionsVersion = 64;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 65;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -266,6 +266,7 @@ twitch-videoad.js text/javascript
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
+                    ${fetchWithTimeout.toString()}
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
                     ${setStreamInfoUrls.toString()}
@@ -458,6 +459,23 @@ twitch-videoad.js text/javascript
             activeBackupPlayerType: streamInfo.BackupEncodingsPlayerTypeIndex >= 0 ? OPT_BACKUP_PLAYER_TYPES[streamInfo.BackupEncodingsPlayerTypeIndex] : null
         });
     }
+    async function fetchWithTimeout(realFetch, url, timeoutMs, label) {
+        if (!url) throw new Error(label + ': no URL to fetch');
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => {
+            timedOut = true;
+            try { controller.abort(); } catch {}
+        }, timeoutMs);
+        try {
+            return await realFetch(url, { signal: controller.signal });
+        } catch (error) {
+            if (timedOut) console.log('[AD DEBUG] ' + label + ' timed out after ' + timeoutMs + 'ms');
+            throw error;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
     async function onFoundAd(streamInfo, textStr, reloadPlayer, realFetch, url, resolutionInfo) {
         let result = textStr;
         streamInfo.IsMidroll = textStr.includes('"MIDROLL"') || textStr.includes('"midroll"');
@@ -481,7 +499,7 @@ twitch-videoad.js text/javascript
         }
         if (streamInfo.BackupEncodings && !streamInfo.BackupEncodings.includes(url)) {
             const streamM3u8Url = getStreamUrlForResolution(streamInfo.BackupEncodings, resolutionInfo);
-            const streamM3u8Response = await realFetch(streamM3u8Url);
+            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, 8000, 'Backup playlist fetch');
             if (streamM3u8Response.status === 200) {
                 return await streamM3u8Response.text();
             }
@@ -524,7 +542,7 @@ twitch-videoad.js text/javascript
                         const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                         urlInfo.searchParams.set('sig', spat.signature);
                         urlInfo.searchParams.set('token', spat.value);
-                        const encodingsM3u8Response = await realFetch(urlInfo.href);
+                        const encodingsM3u8Response = await fetchWithTimeout(realFetch, urlInfo.href, 8000, 'Usher backup fetch');
                         if (encodingsM3u8Response != null && encodingsM3u8Response.status !== 200) {
                             console.log('[AD DEBUG] Usher HTTP ' + encodingsM3u8Response.status + ' for ' + playerType);
                         }
@@ -1034,7 +1052,7 @@ twitch-videoad.js text/javascript
                     // - First m3u8 request is the m3u8 with the video encodings (360p,480p,720p,etc).
                     // - Second m3u8 request is the m3u8 for the given encoding obtained in the first request. At this point we will know if there's ads.
                     let streamInfo = StreamInfos[channelName];
-                    if (streamInfo != null && streamInfo.Encodings != null && (await realFetch(streamInfo.Encodings.match(/^https:.*\.m3u8$/m)?.[0])).status !== 200) {
+                    if (streamInfo != null && streamInfo.Encodings != null && (await fetchWithTimeout(realFetch, streamInfo.Encodings.match(/^https:.*\.m3u8$/m)?.[0], 8000, 'Cached master probe')).status !== 200) {
                         // The cached encodings are dead (the stream probably restarted)
                         streamInfo = null;
                     }
@@ -1048,7 +1066,7 @@ twitch-videoad.js text/javascript
                             setStreamInfoUrls(streamInfo, encodingsM3u8);
                             serverTime = getServerTimeFromM3u8(encodingsM3u8);
                             const resolutionInfo = streamInfo.Urls.values().next().value;
-                            const streamM3u8Response = await realFetch(resolutionInfo.Url);
+                            const streamM3u8Response = await fetchWithTimeout(realFetch, resolutionInfo.Url, 8000, 'Cached variant probe');
                             if (streamM3u8Response.status == 200) {
                                 const streamM3u8 = resolvePlaylistUrls(await streamM3u8Response.text(), streamM3u8Response.url || resolutionInfo.Url);
                                 if (hasAdTags(streamM3u8) || SimulatedAdsDepth > 0) {
@@ -2004,7 +2022,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.96');
+        initializeTASControls('video-swap-new', '1.97');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -2015,6 +2033,20 @@ twitch-videoad.js text/javascript
         // Resume-on-focus alone is enough to keep playback alive across hidden→visible
         // transitions during ads. Sync'd with TTV-AB v6.5.0.
         let wasVideoPlaying = false;
+        let hiddenPauseInputVideo = null;
+        const noteHiddenPauseInput = event => {
+            if (!event.isTrusted || !isDocumentHidden()) return;
+            const code = event.code;
+            const isMediaPause = code === 'MediaPause' || code === 'MediaPlayPause';
+            const target = event.composedPath?.()[0] || event.target;
+            const isPlayerPauseKey = (code === 'Space' || code === 'KeyK') &&
+                (target?.tagName === 'VIDEO' || target?.closest?.('[data-a-target="player-play-pause-button"], [data-test-selector="player-play-pause-button"]'));
+            if (!isMediaPause && !isPlayerPauseKey) return;
+            const current = getPlayerAndState();
+            const video = current?.player?.getHTMLVideoElement?.();
+            if (video && current?.state?.props?.content?.type === 'live') hiddenPauseInputVideo = video;
+        };
+        document.addEventListener('keydown', noteHiddenPauseInput, true);
         const visibilityChange = () => {
             const playerAndState = getPlayerAndState();
             const video = playerAndState?.player?.getHTMLVideoElement?.();
@@ -2023,6 +2055,7 @@ twitch-videoad.js text/javascript
                 return;
             }
             if (isDocumentHidden()) {
+                hiddenPauseInputVideo = null;
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }
