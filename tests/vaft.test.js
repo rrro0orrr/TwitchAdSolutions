@@ -1420,14 +1420,14 @@ for (const file of files) {
 
     test('synthetic resilience: ' + file + ' arms fast autoplay when a Source type only fails its token fetch', async () => {
         for (const [adLaden, failing, expected] of [
-            [['site', 'popout', 'mobile_web'], ['embed'], true],
-            [['site', 'popout', 'mobile_web', 'embed'], [], true],
-            [[], ['site', 'popout', 'mobile_web', 'embed'], false]
+            [['site-PS4', 'site', 'popout', 'mobile_web'], ['embed'], true],
+            [['site-PS4', 'site', 'popout', 'mobile_web', 'embed'], [], true],
+            [[], ['site-PS4', 'site', 'popout', 'mobile_web', 'embed'], false]
         ]) {
             const { context, tokens, realFetch } = backupHarness(adLaden, failing);
             const { url, stream } = registerStream(context);
             await context.processM3U8(url, marked, realFetch);
-            assert.deepEqual(tokens, ['site', 'popout', 'mobile_web', 'embed', 'autoplay']);
+            assert.deepEqual(tokens, ['site-PS4', 'site', 'popout', 'mobile_web', 'embed', 'autoplay']);
             assert.equal(stream.ActiveBackupPlayerType, 'autoplay');
             assert.equal(stream.LastBreakUsedEscapeHatch, expected, 'fast autoplay arming wrong for failing=' + failing.join('+'));
         }
@@ -1437,7 +1437,7 @@ for (const file of files) {
         for (const [values, expected] of [
             [{ PinnedBackupPlayerType: 'popout' }, 'popout'],
             [{ PinnedBackupPlayerType: 'popout', LastCommittedBackupPlayerType: 'site' }, 'site'],
-            [{}, 'site']
+            [{}, 'site-PS4']
         ]) {
             const { context, now, tokens, realFetch } = backupHarness([]);
             const { url, stream } = registerStream(context, {

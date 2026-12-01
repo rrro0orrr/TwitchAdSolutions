@@ -36,7 +36,7 @@ twitch-videoad.js text/javascript
             return;
         }
     }
-    const ourTwitchAdSolutionsVersion = 65;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 66;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2022,7 +2022,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.97');
+        initializeTASControls('video-swap-new', '1.98');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -2059,10 +2059,12 @@ twitch-videoad.js text/javascript
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }
-            if (wasVideoPlaying && !video.ended && video.paused) {
+            const userPausedWhileHidden = hiddenPauseInputVideo === video;
+            if (wasVideoPlaying && !userPausedWhileHidden && !video.ended && video.paused) {
                 video.play()?.catch?.(() => {});
             }
             wasVideoPlaying = false;
+            hiddenPauseInputVideo = null;
         };
         document.addEventListener('visibilitychange', visibilityChange);
         // Hooks for preserving volume / resolution
