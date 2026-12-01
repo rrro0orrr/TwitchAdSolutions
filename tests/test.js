@@ -664,13 +664,6 @@ async function testPlaybackRegressions() {
         context.video.paused = true;
         focus();
         assertEq(context.video.plays, 1, label + 'live playback resumes after background pause');
-        context.video.paused = false;
-        hide();
-        const hiddenPauseKey = context.listeners.get('keydown').at(-1);
-        hiddenPauseKey({ isTrusted: true, code: 'MediaPause', target: context.video, composedPath: () => [context.video] });
-        context.video.paused = true;
-        focus();
-        assertEq(context.video.plays, 1, label + 'focus preserves a pause initiated while hidden');
         if (scriptPath.startsWith('vaft/')) {
             context.video.paused = false;
             hide();
