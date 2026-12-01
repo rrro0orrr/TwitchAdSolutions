@@ -40,7 +40,7 @@ function scriptNodes(source) {
 
 function createScriptContext(source, bindings = {}, nodes = scriptNodes(source)) {
     const declarations = nodes.filter(node => node.type === 'FunctionDeclaration');
-    const context = vm.createContext(bindings);
+    const context = vm.createContext({ AbortController, setTimeout, clearTimeout, ...bindings });
     vm.runInContext(declarations.map(node => source.slice(node.start, node.end)).join('\n'), context);
     vm.runInContext('declareOptions(globalThis)', context);
     return context;
