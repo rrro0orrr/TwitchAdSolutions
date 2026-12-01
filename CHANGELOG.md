@@ -65,6 +65,12 @@
 
 ## Unreleased
 
+- Add the `site-PS4` GQL backup candidate for prerolls, with matching `player_type` parsing in Usher requests; exclude it from midroll recovery.
+- Bound video-swap-new backup playlist fetches so a stalled backup endpoint cannot hold ad recovery indefinitely.
+- Preserve trusted pause input made while the tab is hidden, preventing focus recovery from resuming playback against the user's pause.
+- Serialize the VAFT backup-candidate parser in its worker blob and add regression coverage for that dependency.
+- Versions: vaft 68.5.52 (internal 137); video-swap-new 1.97 (internal 65).
+
 
 ## v68.5.37 (2026-11-01)
 

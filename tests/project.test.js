@@ -345,3 +345,19 @@ test('Violentmonkey test install matches vaft runtime', () => {
     const violentmonkey = normalizeInstallMetadata(readScript('vaft/vaft-violentmonkey.user.js'));
     assert.equal(violentmonkey, standard);
 });
+
+for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+    test('synthetic resilience: PS4 backup candidate keeps its worker dependency in ' + file, async () => {
+        const source = readScript(file);
+        const context = createScriptContext(source, { console: { log() {} } });
+        const requests = [];
+        context.gqlRequest = (body, timeout) => { requests.push({ body, timeout }); return Promise.resolve({ status: 200 }); };
+        await context.getAccessToken('fixture', 'site-PS4', 4000);
+        assert.equal(requests[0].body.variables.playerType, 'site');
+        assert.equal(requests[0].body.variables.platform, 'ps4');
+        assert.equal(requests[0].timeout, 4000);
+        const nodes = scriptNodes(source);
+        const worker = nodes.find(node => node.type === 'VariableDeclarator' && node.id.name === 'newBlobStr').init;
+        assert.match(source.slice(worker.start, worker.end), /\$\{parseBackupCandidate\.toString\(\)\}/);
+    });
+}

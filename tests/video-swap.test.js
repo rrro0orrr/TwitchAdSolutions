@@ -61,3 +61,19 @@ for (const file of files) {
         assert.deepEqual(reloads, [[false, 'early'], [false]]);
     });
 }
+
+for (const file of files) {
+    test('synthetic resilience: internal playlist fetch timeout aborts in ' + file, async () => {
+        const context = createScriptContext(readScript(file), {
+            URL, AbortController, DOMException, setTimeout, clearTimeout,
+            console: { log() {} }, postMessage() {}
+        });
+        const hangingFetch = (url, options) => new Promise((resolve, reject) => {
+            options.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+        await assert.rejects(
+            context.fetchWithTimeout(hangingFetch, 'https://cdn.invalid/playlist.m3u8', 10, 'fixture'),
+            error => error.name === 'AbortError'
+        );
+    });
+}
