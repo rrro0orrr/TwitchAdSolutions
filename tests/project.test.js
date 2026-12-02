@@ -10,6 +10,10 @@ const { root, scripts, readScript, scriptNodes, serializedWorker, createScriptCo
 const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd: root, encoding: 'utf8' }).trim().split(/\r?\n/);
 const canonical = node => JSON.stringify(node, function(key, value) {
     if (['start', 'end', 'raw'].includes(key)) return undefined;
+    // uBlock builds use the equivalent {0,} spelling to avoid a parser-sensitive */ sequence.
+    if (key === 'regex' && value && typeof value.pattern === 'string') {
+        return { ...value, pattern: value.pattern.replace(/\\[\\^:\\n\\]\\*$/, '[^:\\n]{0,}') };
+    }
     // The parsed worker is compared separately because template comments are string values.
     if (this.type === 'VariableDeclarator' && this.id.name === 'newBlobStr' && key === 'init') return { type: 'SerializedWorker' };
     return value;
