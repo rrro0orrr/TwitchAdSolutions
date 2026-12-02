@@ -63,14 +63,18 @@
 - Evidence classification: the failed reloads and retries are confirmed live from the user's log. Why the reloaded player stays empty is not confirmed, and the log cannot tell a dead player from the script watching a stale video element; this change is preventive hardening and is not shown to restore playback. Synthetic checks: the real worker fetch hook keeps the cached master on an ordinary reload and returns the newly fetched one, with a new session and an ad-break-ended message, after the request (before: the cached master); the real `monitorPlayerBuffering` with a fake player sends the request once per retry and not on the first recovery (before: never). Both fail at 68.5.43 for the expected reason and pass now.
 - Versions: vaft 68.5.44 (internal 129), video-swap-new 1.94 (internal 62).
 
-## Unreleased
+## v68.5.54 (2026-12-02)
 
 - Add the `site-PS4` GQL backup candidate for prerolls, with matching `player_type` parsing in Usher requests; exclude it from midroll recovery.
 - Bound video-swap-new backup playlist fetches so a stalled backup endpoint cannot hold ad recovery indefinitely.
 - Preserve trusted pause input made while the tab is hidden, preventing focus recovery from resuming playback against the user's pause.
 - Apply the hidden media-key pause guard to video-swap-new and bump it to 1.98 (internal 66).
 - Serialize the VAFT backup-candidate parser in its worker blob.
-- Versions: vaft 68.5.52 (internal 137); video-swap-new 1.98 (internal 66).
+- Treat `twitch-maf-ad` and `twitch-trigger` DATERANGE classes as non-ad metadata so clean playlists do not start false ad-break recovery. Preserve the separate `twitch-maf-ad` marker stripping used for client-side ads.
+- Defer reload-based buffering, post-break wedge, and ad loading-circle recovery while the browser reports offline and VAFT's worker playlist polling has gone quiet. The guard has a localStorage opt-out: `twitchAdSolutions_disableOfflineGuard=true`.
+- Use the parser-safe `{0,}` spelling for the trailing regex quantifier in the uBlock Origin builds; it is equivalent to `*` and avoids a parser-sensitive `*/` sequence. Keep conflict versions aligned across uBlock, userscript, and Violentmonkey builds.
+- Validation: Node 22 and 24 on Linux and Windows, browser fixtures, lint, packaging/release checks, and security analysis passed on the merged changes.
+- Versions: vaft 68.5.54 (internal 139); video-swap-new 1.99 (internal 67).
 
 
 ## v68.5.37 (2026-11-01)
