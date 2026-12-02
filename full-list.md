@@ -41,9 +41,9 @@
   - Attempts to get a clean stream (low resolution).
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found).
   - Not recommended, `vaft` is a better script.
-- `strip` - [userscript](https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/strip/strip.user.js)
-  - Strips ad segments (no playback until ad-free stream is found).
-  - Not recommended, `vaft` is a better script.
+### Archived userscripts
+
+- `strip` is retired. It removes ad segments and can interrupt playback. Use the supported VAFT install above.
 
 ## Applications / third party websites
 - `streamlink` - [code](https://github.com/streamlink/streamlink) / [website](https://streamlink.github.io/streamlink-twitch-gui/)

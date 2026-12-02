@@ -69,7 +69,7 @@ No configuration is required.
 
 In vaft and video-swap-new, open **Ad blocker settings** in the bottom-right corner of Twitch to change playback preferences. The panel validates settings and can reset them to defaults. Choose **Settings button position** to move it, or enable **Hide settings button**. Press **Alt+Shift+A** outside a text field to reopen a hidden panel. Position and visibility changes apply immediately and persist; reload Twitch after saving playback changes.
 
-Vaft's **Advanced recovery settings > Refresh the page if player recovery fails** option is off by default. After two failed recovery attempts and another 3 seconds without playback progress, it can refresh the page. It respects pauses and navigation and runs at most once every 5 minutes per tab; unavailable tab storage disables the fallback. A refresh can trigger another ad and interrupt chat.
+Vaft's **Advanced recovery settings > Allow page refresh after other recovery failures** option is off by default. Background-freeze recovery can refresh even when this option is off. After two failed recovery attempts and another 3 seconds without playback progress, it can refresh the page. It respects pauses, ad breaks, and navigation and runs at most once every 5 minutes per tab; unavailable tab storage disables the fallback. A refresh can trigger another ad and interrupt chat.
 
 ### Diagnostics
 

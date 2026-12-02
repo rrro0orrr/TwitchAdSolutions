@@ -116,8 +116,14 @@ test('synthetic resilience: Brave retry times out even when the manager sends no
 
 test('synthetic resilience: Brave retry handles a rejected promise from a modern manager', async () => {
     const fixture = braveHarness(() => Promise.reject(new Error('fixture transport failure')));
+    const original = new Response('{"errors":[{"message":"failed integrity check"}]}');
+    Object.defineProperty(original, 'url', { value: 'https://gql.twitch.tv/gql' });
+    fixture.window.fetch = async () => original;
     fixture.load('vaft/twitch-brave-fix.user.js');
-    assert.deepEqual(await (await fixture.window.fetch('https://gql.twitch.tv/gql')).json(), { errors: [{ message: 'failed integrity check' }] });
+    const response = await fixture.window.fetch('https://gql.twitch.tv/gql');
+    assert.equal(response, original);
+    assert.equal(response.url, 'https://gql.twitch.tv/gql');
+    assert.deepEqual(await response.json(), { errors: [{ message: 'failed integrity check' }] });
     assert.equal(fixture.timers.size, 0);
 });
 
@@ -352,4 +358,10 @@ test('Violentmonkey test install matches vaft runtime', () => {
     const standard = normalizeInstallMetadata(readScript('vaft/vaft.user.js'));
     const violentmonkey = normalizeInstallMetadata(readScript('vaft/vaft-violentmonkey.user.js'));
     assert.equal(violentmonkey, standard);
+});
+
+test('legacy strip preserves the active version marker when skipped', () => {
+    const window = { twitchAdSolutionsVersion: 142 };
+    vm.runInNewContext(readScript('strip/strip.user.js'), { window, console: { log() {} } });
+    assert.equal(window.twitchAdSolutionsVersion, 142);
 });

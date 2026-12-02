@@ -5,6 +5,48 @@ const { readScript, createScriptContext } = require('./scripts');
 const files = ['video-swap-new/video-swap-new.user.js', 'video-swap-new/video-swap-new-ublock-origin.js'];
 
 for (const file of files) {
+    test('synthetic resilience: reload preserves user changes and ignores unrelated media in ' + file, () => {
+        const active = { muted: false };
+        const unrelated = { muted: true };
+        const timers = [];
+        const values = new Map([['video-muted', '{"default":false}'], ['volume', '0.5']]);
+        const current = {
+            player: {
+                core: { state: { muted: false, volume: 0.5, quality: { group: '720p' } } },
+                isPaused: () => false, getHTMLVideoElement: () => active, play: async () => {}
+            },
+            state: { setSrc() {} }
+        };
+        const document = Object.assign(new EventTarget(), {
+            querySelector: () => unrelated,
+            getElementsByTagName: () => [unrelated, active]
+        });
+        const context = createScriptContext(readScript(file), {
+            window: { location: { href: 'https://www.twitch.tv/fixture' } },
+            document, localStorageHookFailed: true,
+            localStorage: {
+                getItem: key => values.get(key) ?? null,
+                setItem: (key, value) => values.set(key, value),
+                removeItem: key => values.delete(key)
+            },
+            setTimeout: callback => timers.push(callback)
+        });
+        context.getPlayerAndState = () => current;
+        context.recordTASDiagnostic = () => {};
+        context.ReloadCooldownSeconds = 0;
+
+        context.reloadTwitchPlayer(false, 'early');
+        assert.equal(active.muted, false);
+        active.muted = true;
+        values.set('video-muted', '{"default":true}');
+        document.dispatchEvent(new Event('canplay'));
+        for (const callback of timers) callback();
+        assert.equal(active.muted, true);
+        assert.equal(unrelated.muted, true);
+        assert.equal(values.get('video-muted'), '{"default":true}');
+        assert.equal(values.has('video-quality'), false);
+    });
+
     test('synthetic resilience: backup merge preserves variants without resolution in ' + file, async () => {
         const video = 'https://cdn.invalid/video.m3u8';
         const audio = 'https://cdn.invalid/audio.m3u8';
