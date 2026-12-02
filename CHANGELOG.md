@@ -1,3 +1,10 @@
+## v68.5.55 (2026-12-02)
+
+- Safely serialize video-swap worker options and captured headers.
+- Restrict strip GQL rewrites to the Twitch endpoint and tolerate malformed request bodies.
+- Report observed non-live segments and committed backups independently at VAFT break end.
+- Versions: vaft 68.5.55 (internal 140); video-swap-new 1.100 (internal 68); strip 1.14 (internal 31).
+
 ## v68.5.51 (2026-12-01)
 
 - Prevent background tabs from triggering false live-edge drift correction or post-break video-wedge recovery. Hidden playback can advance the player clock while frame decoding is throttled; the monitors now pause or discard stale baselines while hidden and ignore the first visible drift sample. Picture-in-Picture continues to use wedge monitoring.
