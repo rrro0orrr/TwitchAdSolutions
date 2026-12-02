@@ -583,7 +583,19 @@
                                                 const variant = streamInfo.Urls.get(normalLines[j + 1].trimEnd());
                                                 if (!variant) continue;
                                                 const lowResUrl = getStreamUrlForResolution(encodingsM3u8, variant);
-                                                const lowResInf = encodingsM3u8.match(new RegExp(`^.*(?=\n.*${lowResUrl})`, 'm'))?.[0];
+                                                // Find the STREAM-INF line immediately before this variant URL. Playlist URLs are
+                                                // remote input; interpolating one into a RegExp lets characters such as '(' throw
+                                                // SyntaxError and makes '.', '?' and '+' change the match.
+                                                let lowResInf = null;
+                                                if (typeof lowResUrl === 'string' && lowResUrl) {
+                                                    const encodingsLines = encodingsM3u8.split(/\r?\n/);
+                                                    for (let k = 1; k < encodingsLines.length; k++) {
+                                                        if (encodingsLines[k].includes(lowResUrl)) {
+                                                            lowResInf = encodingsLines[k - 1];
+                                                            break;
+                                                        }
+                                                    }
+                                                }
                                                 if (!lowResInf) continue;
                                                 const lowResSettings = parseAttributes(lowResInf.substring(lowResInf.indexOf(':') + 1));
                                                 const codecsKey = 'CODECS';
