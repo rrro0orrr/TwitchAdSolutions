@@ -104,6 +104,16 @@ function monitorHarness(file, hasPlayed = true) {
 }
 
 for (const file of files) {
+    test('synthetic resilience: ' + file + ' stops background-freeze recovery when an ad break starts', async () => {
+        const h = recoveryHarness(file);
+        const recovery = h.context.doTwitchPlayerTask(false, true, 'background-freeze');
+        assert.equal(h.reloads.length, 1, 'background freeze did not start recovery');
+        h.context.playerBufferState.inAdBreak = true;
+        h.advance(150);
+        assert.equal(await recovery, false, 'background recovery continued after ad-break recovery took over');
+        assert.equal(h.reloads.length, 1, 'background recovery retried during the ad break');
+    });
+
     test('synthetic resilience: ' + file + ' pause ownership clears a Twitch pause while its logical player is playing', () => {
         const h = monitorHarness(file);
         h.current.player.isPaused = () => false;
