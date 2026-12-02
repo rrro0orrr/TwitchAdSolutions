@@ -1398,7 +1398,7 @@ for (const file of files) {
         assert.equal(context.allowWorkerCrashReload(301002), false);
     });
 
-    const marked = clean.replace('#EXT-X-TARGETDURATION', '#EXT-X-DATERANGE:CLASS="twitch-trigger"\n#EXT-X-TARGETDURATION');
+    const marked = clean.replace('#EXT-X-TARGETDURATION', '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad"\n#EXT-X-TARGETDURATION');
     function backupHarness(adLaden, failing = []) {
         const now = 1000000, tokens = [];
         const h = harness(file, { Date: class extends Date { static now() { return now; } } });
