@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 140;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 141;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -3508,6 +3508,9 @@ twitch-videoad.js text/javascript
             };
             const poll = () => {
                 if (!isCurrent() || document.pictureInPictureElement) { finish(false); return; }
+                // Once the worker reports an ad break, let ad-break recovery own playback.
+                // A background-freeze reload can otherwise keep replacing the player during the break.
+                if (reloadKind === 'background-freeze' && playerBufferState.inAdBreak) { finish(false, 'ad-break'); return; }
                 if (needsUpgrade) {
                     needsUpgrade = false;
                     reload();
