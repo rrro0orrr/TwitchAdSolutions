@@ -319,6 +319,27 @@ for (const script of scripts) {
             await expect(page.getByRole('button', { name: 'Ad blocker settings', exact: true })).toBeVisible();
         });
 
+        test('synthetic resilience: ' + script.file + ' refreshes after exhausted background-freeze recovery without opt-in', async ({ page, context }) => {
+            await bootRecovery(page, context, script.file);
+            let navigations = 0;
+            page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++; });
+            await page.evaluate(() => {
+                expect(localStorage.getItem('twitchAdSolutions_pageRefreshFallback')).toBeNull();
+                window.__recoveryFixture.retainVideo = true;
+                window.__recoveryFixture.current.video.playbackRate = 0;
+                Object.defineProperty(window.__recoveryFixture.current.video, 'readyState', { configurable: true, value: 1 });
+                Object.defineProperty(window.__recoveryFixture.current.video, 'buffered', { configurable: true, value: { length: 0 } });
+            });
+            await page.evaluate(() => window.__recoveryFixture.reload('background-freeze'));
+            await page.clock.runFor(13000);
+            expect(await page.evaluate(() => window.__recoveryFixture.reloads.length)).toBe(2);
+            expect(navigations).toBe(0);
+            await page.clock.runFor(2500);
+            await expect.poll(() => navigations).toBe(1);
+            await expect.poll(() => page.evaluate(() => Number(sessionStorage.getItem('twitchAdSolutions_lastPageRefreshAt')))).toBeGreaterThan(0);
+            await expect(page.getByRole('button', { name: 'Ad blocker settings', exact: true })).toBeVisible();
+        });
+
         test('synthetic resilience: ' + script.file + ' resets a native paused video with a playing wrapper', async ({ page, context }) => {
             await bootRecovery(page, context, script.file);
             await page.clock.runFor(600);
