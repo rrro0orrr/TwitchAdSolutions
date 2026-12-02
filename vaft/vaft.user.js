@@ -3572,6 +3572,9 @@
             };
             const poll = () => {
                 if (!isCurrent() || document.pictureInPictureElement) { finish(false); return; }
+                // Once the worker reports an ad break, let ad-break recovery own playback.
+                // A background-freeze reload can otherwise keep replacing the player during the break.
+                if (reloadKind === 'background-freeze' && playerBufferState.inAdBreak) { finish(false, 'ad-break'); return; }
                 if (needsUpgrade) {
                     needsUpgrade = false;
                     reload();
