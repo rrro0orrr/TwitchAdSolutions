@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 137;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 138;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -52,9 +52,10 @@ twitch-videoad.js text/javascript
         // prefixed so we don't re-introduce the PR #120 false-positive from bare
         // 'stitched' substring match. The specific twitch-stitched-ad DATERANGE
         // marker is a subset of this prefix.
-        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched', 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"', 'EXT-X-DATERANGE:CLASS="twitch-trigger"'];
+        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched'];
+        // Captured clean playlists commonly carry twitch-maf-ad and twitch-trigger; these classes do not identify an ad break.
         // Confirmed session/source metadata, never ad markers — filter from candidate log.
-        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment'];
+        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment', 'twitch-maf-ad', 'twitch-trigger'];
         scope.AdSegmentURLPatterns = ['/adsquared/', '/_404/', '/processing'];
         // Precompiled regexes shared across the stripAdSegments hot path. Declared
         // here (serialized into the worker blob with declareOptions) so literals
@@ -94,6 +95,7 @@ twitch-videoad.js text/javascript
         scope.RecoverFromSilentMute = true;// On hard reload, if the element is already muted but vaft has successfully unmuted at any point earlier this session, treat it as a silent Twitch re-mute and recover via the backstop. Default on; set twitchAdSolutions_recoverFromSilentMute=false to disable (useful for users who deliberately mute mid-session).
         scope.BlockClientSideAds = true;// Fail client-side ad requests (edge.ads.twitch.tv, vaes.amazon-adsystem.com) and strip the twitch-maf-ad DATERANGE that cues them. These ads play as a separate video outside the m3u8, so stripping and backup swaps never touch them. Set twitchAdSolutions_blockClientSideAds=false to turn it OFF.
         scope.DisablePostBreakWedge = false;// Post-break video-wedge recovery (mirrors GosuDRM/TTV-AB _checkPostBreakWedge, v12.0.0). Detects "audio running, video frozen" after an ad break — playhead advancing while the decoder emits no new frames — via getVideoPlaybackQuality().totalVideoFrames, which the currentTime-based freeze checks can't see. Default on. Set twitchAdSolutions_disablePostBreakWedge=true to turn it OFF.
+        scope.DisableOfflineGuard = false;// Skip reload-based recovery while offline; set twitchAdSolutions_disableOfflineGuard=true to disable the guard.
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers). Despite the name, gates BOTH enhanced families (HEVC and AV1) since v68.5.3.
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
@@ -524,6 +526,7 @@ twitch-videoad.js text/javascript
                     if (e.data.sessionId) latestStreamSession = e.data.sessionId;
                     if (e.data.key === 'TASDiagnostic') recordTASDiagnostic(e.data);
                     if (e.data.key == 'UpdateAdBlockBanner') {
+                        playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
                         // Track backup stream switches (start and end of ad break)
                         if (e.data.hasAds !== !!playerBufferState.inAdBreak) {
@@ -2275,6 +2278,7 @@ twitch-videoad.js text/javascript
         lastFixTime: 0,
         isLive: true,
         lastBackupSwitchAt: 0,
+        lastWorkerPollAt: 0,
         lastReloadAt: 0,
         activeBackupPlayerType: null,
         recoveryFailedAt: 0,
@@ -2494,6 +2498,22 @@ twitch-videoad.js text/javascript
         return document.hidden === true || document.webkitHidden === true;
     }
     // Poll the player state to detect and fix buffering caused by ad stream switching
+    function isOfflineNow() {
+        try {
+            if (DisableOfflineGuard || typeof navigator === 'undefined' || navigator.onLine !== false) { return false; }
+            // navigator.onLine can be false during VPN handovers. Confirm it against worker playlist
+            // polling, which continues to arrive while the connection is usable.
+            const lastPoll = playerBufferState.lastWorkerPollAt || 0;
+            return !lastPoll || (Date.now() - lastPoll) > 6000;
+        } catch { return false; }
+    }
+    let loggedOfflineSkipAt = 0;
+    function logOfflineSkip(what) {
+        const now = Date.now();
+        if (now - loggedOfflineSkipAt < 30000) { return; }
+        loggedOfflineSkipAt = now;
+        console.log('[AD DEBUG] Offline — skipping ' + what + '; retry remains available when the connection returns');
+    }
     function monitorPlayerBuffering() {
         clearTimeout(monitorPlayerBuffering.timeoutId);
         let rescheduleDelay = PlayerBufferingDelay;
@@ -2617,8 +2637,10 @@ twitch-videoad.js text/javascript
                                 // Cap: at most ONE reload per recovery window. After reloading once,
                                 // stay on pause/play until playback recovers. Prevents reload cascades.
                                 const wouldEscalate = playerBufferState.fixAttempts >= 3;
-                                const escalateToReload = wouldEscalate && (DisableReloadCap || !playerBufferState.recoveryReloadUsed);
-                                const reloadCapNote = wouldEscalate && !escalateToReload ? ' (reload cap reached, pause/play only — set twitchAdSolutions_disableReloadCap=true to bypass)' : (escalateToReload ? ' (escalating to reload)' : '');
+                                const offlineReloadDeferred = wouldEscalate && isOfflineNow();
+                                const escalateToReload = wouldEscalate && (DisableReloadCap || !playerBufferState.recoveryReloadUsed) && !offlineReloadDeferred;
+                                if (offlineReloadDeferred) logOfflineSkip('buffer recovery reload');
+                                const reloadCapNote = offlineReloadDeferred ? ' (offline; reload deferred)' : (wouldEscalate && !escalateToReload ? ' (reload cap reached, pause/play only — set twitchAdSolutions_disableReloadCap=true to bypass)' : (escalateToReload ? ' (escalating to reload)' : ''));
                                 console.log('Attempt to fix buffering position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration + reloadCapNote);
                                 // Seek past buffer gap instead of stalling + drift to recover
                                 const video = player.getHTMLVideoElement?.();
@@ -2772,7 +2794,10 @@ twitch-videoad.js text/javascript
                                     // Wedge evidence — playhead advanced but ~no new frames.
                                     playerBufferState.wedgeHealthy = 0;
                                     playerBufferState.wedgeEvidence = (playerBufferState.wedgeEvidence || 0) + 1;
-                                    if (playerBufferState.wedgeEvidence >= 6) {
+                                    if (playerBufferState.wedgeEvidence >= 6 && isOfflineNow()) {
+                                        playerBufferState.wedgeEvidence = 0;
+                                        logOfflineSkip('post-break wedge recovery');
+                                    } else if (playerBufferState.wedgeEvidence >= 6) {
                                         playerBufferState.wedgeEvidence = 0;
                                         playerBufferState.wedgeActions = (playerBufferState.wedgeActions || 0) + 1;
                                         const wedgeReload = playerBufferState.wedgeActions >= 2;// nudge first, reload if it recurs
@@ -2942,6 +2967,9 @@ twitch-videoad.js text/javascript
                     if (isStalled && cooldownExpired && !recentReload && playerBufferState.hasHadData) {
                         if (!playerBufferState.adStallStartAt) {
                             playerBufferState.adStallStartAt = Date.now();
+                        } else if ((Date.now() - playerBufferState.adStallStartAt) > 3000 && isOfflineNow()) {
+                            // Keep the original stall start so recovery can run promptly after reconnect.
+                            logOfflineSkip('loading-circle reload during the ad break');
                         } else if ((Date.now() - playerBufferState.adStallStartAt) > 3000) {
                             console.log('[AD DEBUG] Loading circle detected during ad break (' + ((Date.now() - playerBufferState.adStallStartAt) / 1000).toFixed(1) + 's stall, readyState=' + video.readyState + ') — early reload');
                             playerBufferState.lastAdStallReloadAt = Date.now();
@@ -4365,6 +4393,11 @@ twitch-videoad.js text/javascript
         if (lsDisablePostBreakWedge === 'true') {
             DisablePostBreakWedge = true;
             console.log('[AD DEBUG] Post-break video-wedge recovery DISABLED via localStorage — audio-alive/video-frozen after a break will not be auto-recovered');
+        }
+        const lsDisableOfflineGuard = localStorage.getItem('twitchAdSolutions_disableOfflineGuard');
+        if (lsDisableOfflineGuard === 'true') {
+            DisableOfflineGuard = true;
+            console.log('[AD DEBUG] Offline recovery guard DISABLED via localStorage');
         }
         const lsHideAdOverlay = localStorage.getItem('twitchAdSolutions_hideAdOverlay');
         if (lsHideAdOverlay === 'true') {
