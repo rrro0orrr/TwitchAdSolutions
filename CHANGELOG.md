@@ -1,3 +1,11 @@
+## v68.5.56 (2026-12-02)
+
+- Stop background-freeze recovery when the worker reports that an ad break has started. A hidden-tab stall can trigger a player reload just before midroll detection; continuing the background recovery during the break competes with ad-break handling and the end-of-break reset.
+- Evidence classification: synthetic edge case / preventive hardening. The supplied v139 log shows background recovery overlapping a midroll and post-break handling, but the player freeze was not reproduced live or from a captured response.
+- Validation: added a synthetic regression for an ad break arriving during background-freeze recovery. The pre-fix PR revision did not include the guard in the synchronized VAFT variants; current checks are rerunning.
+
+- Versions: vaft 68.5.56 (internal 141).
+
 ## v68.5.55 (2026-12-02)
 
 - Safely serialize video-swap worker options and captured headers.
