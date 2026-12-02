@@ -323,8 +323,8 @@ for (const script of scripts) {
             await bootRecovery(page, context, script.file);
             let navigations = 0;
             page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++; });
+            expect(await page.evaluate(() => localStorage.getItem('twitchAdSolutions_pageRefreshFallback'))).toBeNull();
             await page.evaluate(() => {
-                expect(localStorage.getItem('twitchAdSolutions_pageRefreshFallback')).toBeNull();
                 window.__recoveryFixture.retainVideo = true;
                 window.__recoveryFixture.current.video.playbackRate = 0;
                 Object.defineProperty(window.__recoveryFixture.current.video, 'readyState', { configurable: true, value: 1 });
