@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft - Violentmonkey test)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.55
+// @version      68.5.56
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 140;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 141;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'Violentmonkey';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -3572,6 +3572,9 @@
             };
             const poll = () => {
                 if (!isCurrent() || document.pictureInPictureElement) { finish(false); return; }
+                // Once the worker reports an ad break, let ad-break recovery own playback.
+                // A background-freeze reload can otherwise keep replacing the player during the break.
+                if (reloadKind === 'background-freeze' && playerBufferState.inAdBreak) { finish(false, 'ad-break'); return; }
                 if (needsUpgrade) {
                     needsUpgrade = false;
                     reload();
