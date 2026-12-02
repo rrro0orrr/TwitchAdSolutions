@@ -65,7 +65,7 @@ for (const file of files) {
         const backup = 'https://cdn.invalid/variant(a).m3u8';
         const videoAttributes = '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.B0"';
         const backupAttributes = '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,CODECS="avc1.4d401f"';
-        const media = '#EXTM3U\\n#EXTINF:2,\\nhttps://cdn.invalid/segment.ts\\n';
+        const media = '#EXTM3U\n#EXTINF:2,\nhttps://cdn.invalid/segment.ts\n';
         const context = createScriptContext(readScript(file), {
             URL, console: { log() {}, error() {} }, postMessage() {}
         });
@@ -73,13 +73,13 @@ for (const file of files) {
             streamPlaybackAccessToken: { signature: 'fixture', value: 'fixture' }
         });
         const stream = context.createStreamInfo('fixture', '');
-        stream.Encodings = ['#EXTM3U', videoAttributes, original].join('\\n');
+        stream.Encodings = ['#EXTM3U', videoAttributes, original].join('\n');
         context.setStreamInfoUrls(stream, stream.Encodings);
 
         const result = await context.onFoundAd(stream, '#EXTM3U', false, async url => {
             if (url === backup) return new Response(media);
             assert.equal(new URL(url).hostname, 'usher.ttvnw.net');
-            return new Response(['#EXTM3U', backupAttributes, backup].join('\\n'));
+            return new Response(['#EXTM3U', backupAttributes, backup].join('\n'));
         }, original, stream.Urls.get(original));
 
         assert.equal(result, media);
