@@ -157,3 +157,31 @@ for (const file of [...mainFiles.filter(file => file.startsWith('video-swap-new'
         });
     }
 }
+
+test('synthetic resilience: strip rewrites only valid Twitch GQL requests', async () => {
+    const calls = [];
+    const window = { fetch(...args) { calls.push(args); return Promise.resolve(new Response('ok')); } };
+    const context = createScriptContext(readScript('strip/strip.user.js'), {
+        window, URL, Request, Response, console: { log() {} }, loggedCsaiTypes: new Set()
+    });
+    context.ForceAccessTokenPlayerType = 'popout';
+    context.hookFetch();
+    const body = JSON.stringify({ operationName: 'PlaybackAccessToken', variables: { playerType: 'site' } });
+    for (const input of ['https://gql.twitch.tv/gql', new URL('https://gql.twitch.tv/gql'), new Request('https://gql.twitch.tv/gql')]) {
+        const init = { body };
+        await window.fetch(input, init);
+        assert.equal(JSON.parse(init.body).variables.playerType, 'popout');
+    }
+    for (const input of ['https://gql.twitch.tv.evil.example/gql', 'https://example.com/?gql', 'https://user@gql.twitch.tv/gql', 'https://gql.twitch.tv/other']) {
+        const init = { body };
+        await window.fetch(input, init);
+        assert.equal(init.body, body);
+    }
+    const bad = { body: 'PlaybackAccessToken {' };
+    await window.fetch('https://gql.twitch.tv/gql', bad);
+    assert.equal(bad.body, 'PlaybackAccessToken {');
+    context.DisableMatureConentPopup = true;
+    await window.fetch('https://gql.twitch.tv/gql', { body: '{' });
+    await window.fetch('https://gql.twitch.tv/gql');
+    assert.equal(calls.length, 10);
+});

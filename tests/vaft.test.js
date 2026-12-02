@@ -1449,3 +1449,35 @@ for (const file of files) {
         }
     });
 }
+
+for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaft/vaft-ublock-origin.js']) {
+    test('synthetic resilience: ' + file + ' reports break observations independently', async () => {
+        for (const seen of [false, true]) for (const backup of [null, 'popout']) {
+            const logs = [];
+            const { context } = harness(file, { console: { log: (...args) => logs.push(args.join(' ')), error() {} } });
+            const { url, stream } = registerStream(context, { IsShowingAd: true, HasConfirmedAdAttrs: true,
+                CleanPlaylistCount: 2, AdSegmentsSeenThisBreak: seen, LastCommittedBackupPlayerType: backup });
+            await context.processM3U8(url, clean, null);
+            const line = logs.find(line => line.includes('Ad break ended with 0 segments stripped'));
+            assert.ok(line);
+            assert.ok(line.includes(seen ? '; non-live segments observed' : '; no non-live segments observed'));
+            assert.ok(line.includes(backup ? '; backup committed: popout' : '; no backup committed'));
+            assert.equal(stream.AdSegmentsSeenThisBreak, false);
+        }
+    });
+}
+
+for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaft/vaft-ublock-origin.js']) {
+    test('synthetic resilience: ' + file + ' tracks segment observations through early returns', async () => {
+        const { context } = harness(file);
+        context.IsAdStrippingEnabled = false;
+        const { url, stream } = registerStream(context, { IsShowingAd: true, CsaiOnlyThisBreak: true });
+        const marker = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n';
+        await context.processM3U8(url, marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n', null);
+        assert.equal(stream.AdSegmentsSeenThisBreak, false);
+        await context.processM3U8(url, marker + '#EXTINF:2,ad\nhttps://fixture.invalid/ad.ts\n', null);
+        assert.equal(stream.AdSegmentsSeenThisBreak, true);
+        await context.processM3U8(url, marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n', null);
+        assert.equal(stream.AdSegmentsSeenThisBreak, true);
+    });
+}

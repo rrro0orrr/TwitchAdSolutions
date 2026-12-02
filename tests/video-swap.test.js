@@ -90,3 +90,23 @@ for (const file of files) {
     });
 
 }
+
+for (const file of files) {
+    test('synthetic resilience: worker values survive serialization in ' + file, () => {
+        const vm = require('node:vm');
+        const acorn = require('acorn');
+        const { scriptNodes } = require('./scripts');
+        const source = readScript(file), nodes = scriptNodes(source);
+        const template = nodes.find(node => node.type === 'VariableDeclarator' && node.id.name === 'newBlobStr').init;
+        const context = createScriptContext(source, { console, URL, twitchBlobUrl: 'blob:https://www.twitch.tv/fixture' }, nodes);
+        const values = { OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE: "pop'out\\\n", gql_device_id: "id'\\", AuthorizationHeader: "OAuth 'test", ClientIntegrityHeader: 'test\nvalue' };
+        Object.assign(context, values);
+        const worker = vm.runInContext(source.slice(template.start, template.end), context);
+        acorn.parse(worker, { ecmaVersion: 2022 });
+        for (const [name, value] of Object.entries(values)) {
+            const match = new RegExp('^\\s*' + name + ' = (.*);$', 'm').exec(worker.slice(worker.indexOf('declareOptions(self);')));
+            assert.ok(match, name);
+            assert.equal(vm.runInNewContext(match[1]), value);
+        }
+    });
+}

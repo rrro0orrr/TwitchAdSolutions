@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 139;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 140;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -182,6 +182,7 @@ twitch-videoad.js text/javascript
             AdBreakStartedAt: 0,
             PodLength: 1,
             HasConfirmedAdAttrs: false,
+            AdSegmentsSeenThisBreak: false,// Non-live playlist segments observed during the current break
             CleanPlaylistCount: 0,
             LastCandidateCleanAt: 0,
             LastCleanSequence: null,
@@ -1437,6 +1438,7 @@ twitch-videoad.js text/javascript
                 streamInfo.EarlyReloadCount = 0;
                 streamInfo.EarlyReloadAtPoll = 0;
                 // Track high-confidence ad markers to distinguish real ads from false-positive signifier matches
+                streamInfo.AdSegmentsSeenThisBreak = false;
                 streamInfo.HasConfirmedAdAttrs = textStr.includes('X-TV-TWITCH-AD-AD-SESSION-ID') || textStr.includes('X-TV-TWITCH-AD-RADS-TOKEN');
                 streamInfo.CycleRescuedThisBreak = false;
                 streamInfo.LastCommittedBackupPlayerType = null;
@@ -1449,6 +1451,10 @@ twitch-videoad.js text/javascript
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: false
                 });
+            }
+            // This is an observation, not proof of ad delivery: some playlists omit the live label.
+            if (!streamInfo.AdSegmentsSeenThisBreak && textStr.split(/\r?\n/).some(line => line.startsWith('#EXTINF') && !line.includes(',live'))) {
+                streamInfo.AdSegmentsSeenThisBreak = true;
             }
             // Spoof ad-completion every ad-laden poll (not just break-start). Twitch
             // discloses each ad's DATERANGE only as that ad starts, so multi-ad pods
@@ -1996,6 +2002,10 @@ twitch-videoad.js text/javascript
                     console.log('[AD DEBUG] Ad break stats: ' + streamInfo.TotalAllStrippedPolls + ' all-stripped polls, freeze duration: ' + wallClockFreeze + reloadInfo);
                 }
                 const hadStrippedSegments = streamInfo.NumStrippedAdSegments > 0;
+                if (!hadStrippedSegments) {
+                    console.log('[AD DEBUG] Ad break ended with 0 segments stripped; ' + (streamInfo.AdSegmentsSeenThisBreak ? 'non-live segments observed' : 'no non-live segments observed') + (streamInfo.LastCommittedBackupPlayerType ? '; backup committed: ' + streamInfo.LastCommittedBackupPlayerType : '; no backup committed'));
+                }
+                streamInfo.AdSegmentsSeenThisBreak = false;
                 const totalAllStrippedPolls = streamInfo.TotalAllStrippedPolls;
                 // Only count toward false-positive guard if the m3u8 lacked high-confidence ad markers.
                 // Confirmed ads (with X-TV-TWITCH-AD-AD-SESSION-ID etc.) that produce 0 strips are real ads
@@ -2061,7 +2071,7 @@ twitch-videoad.js text/javascript
                     postStreamMessage(streamInfo, { key: 'ReloadPlayer', kind: 'early' });
                 } else if (!hadStrippedSegments) {
                     if (!streamInfo.LastCommittedBackupPlayerType) {
-                        console.log('[AD DEBUG] CSAI-only ad break (stripped 0) — clearing backup without player action');
+                        console.log('[AD DEBUG] Clearing backup without player action');
                     }
                     // If a backup was committed during this break (escape hatch
                     // or cycle rescue that didn't meet cycleRescuedCleanly criteria), the
