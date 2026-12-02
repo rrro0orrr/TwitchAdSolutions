@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      1.100
+// @version      1.101
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 68;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 69;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'userscript';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1529,92 +1529,47 @@
             console.log('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
             return;
         }
-        const lsKeyQuality = 'video-quality';
-        const lsKeyMuted = 'video-muted';
-        const lsKeyVolume = 'volume';
-        const lsKeyLowLatency = 'lowLatencyModeEnabled';// Preserve user's low-latency toggle across reloads (TTV-AB parity)
-        const lsKeyPersistence = 'persistenceEnabled';// Preserve autoplay/persistence toggle across reloads (TTV-AB parity)
-        let currentQualityLS = null;
-        let currentMutedLS = null;
-        let currentVolumeLS = null;
-        let currentLowLatencyLS = null;
-        let currentPersistenceLS = null;
-        try {
-            currentQualityLS = localStorage.getItem(lsKeyQuality);
-            currentMutedLS = localStorage.getItem(lsKeyMuted);
-            currentVolumeLS = localStorage.getItem(lsKeyVolume);
-            currentLowLatencyLS = localStorage.getItem(lsKeyLowLatency);
-            currentPersistenceLS = localStorage.getItem(lsKeyPersistence);
-            if (localStorageHookFailed && player?.core?.state) {
-                localStorage.setItem(lsKeyMuted, JSON.stringify({default:player.core.state.muted}));
-                localStorage.setItem(lsKeyVolume, player.core.state.volume);
-            }
-            if (player?.core?.state?.quality?.group) {
-                localStorage.setItem(lsKeyQuality, JSON.stringify({default:player.core.state.quality.group}));
-            }
-        } catch {}
-        // Pre-mute through hard reload (setSrc always tears down MSE) to hide the audio
-        // click at the MSE discontinuity boundary. Restored on `canplay` with 1500ms cap.
-        try {
-            const v = document.querySelector('video');
-            if (v && !v.muted) {
-                v.muted = true;
-                // Multi-event restore: canplay/playing/loadeddata — first-fired wins.
-                let done = false;
-                const restore = () => {
-                    if (done) return;
-                    done = true;
-                    document.removeEventListener('canplay', listener, true);
-                    document.removeEventListener('playing', listener, true);
-                    document.removeEventListener('loadeddata', listener, true);
-                    try {
-                        const cur = document.querySelector('video');
-                        if (cur) cur.muted = false;
-                    } catch {}
-                };
-                const listener = (e) => {
-                    if (e.target && e.target.tagName === 'VIDEO') restore();
-                };
-                document.addEventListener('canplay', listener, true);
-                document.addEventListener('playing', listener, true);
-                document.addEventListener('loadeddata', listener, true);
-                setTimeout(restore, 4000);// Bumped 2500ms → 4000ms for Edge slow-init slack.
-            }
-        } catch {}
-        playerState.setSrc({ isNewMediaPlayerInstance: true, refreshAccessToken: true });
-        player.play()?.catch?.(() => {});
-        // Always restore muted/volume state after reload — Chrome autoplay policy can force muted.
-        // Block must always run: if Twitch hasn't written LS values yet (fresh session, private mode,
-        // cleared cache), the video still needs unmute after Chrome's autoplay mute on reload.
-        {
-            setTimeout(() => {
+        // Stage the current player preferences for setSrc. Restore only the values
+        // this reload wrote, so changes made by the user during recovery survive.
+        const route = window.location.href;
+        reloadTwitchPlayer.restoreStagedSettings?.();
+        const staged = new Map();
+        const stage = (key, value) => {
+            const previous = localStorage.getItem(key);
+            if (previous === value) return;
+            localStorage.setItem(key, value);
+            staged.set(key, { previous, value });
+        };
+        const restore = () => {
+            if (reloadTwitchPlayer.restoreStagedSettings !== restore) return;
+            reloadTwitchPlayer.restoreStagedSettings = null;
+            if (window.location.href !== route || getPlayerAndState()?.state !== playerState) return;
+            for (const [key, { previous, value }] of staged) {
                 try {
-                    if (currentQualityLS) {
-                        localStorage.setItem(lsKeyQuality, currentQualityLS);
-                    }
-                    if (currentMutedLS) {
-                        localStorage.setItem(lsKeyMuted, currentMutedLS);
-                    }
-                    if (currentVolumeLS) {
-                        localStorage.setItem(lsKeyVolume, currentVolumeLS);
-                    }
-                    if (currentLowLatencyLS !== null) {
-                        localStorage.setItem(lsKeyLowLatency, currentLowLatencyLS);
-                    }
-                    if (currentPersistenceLS !== null) {
-                        localStorage.setItem(lsKeyPersistence, currentPersistenceLS);
-                    }
-                    const videos = document.getElementsByTagName('video');
-                    // Respect user's mute intent: only force-unmute if LS didn't say mute.
-                    // Twitch writes video-muted as '{"default":true}' when user muted via UI;
-                    // Chrome autoplay policy can mute even if user didn't (no LS signal).
-                    const userIntendedMute = currentMutedLS && currentMutedLS.includes('"default":true');
-                    if (videos.length > 0 && videos[0].muted && !userIntendedMute) {
-                        videos[0].muted = false;
-                    }
+                    if (localStorage.getItem(key) !== value) continue;
+                    if (previous === null) localStorage.removeItem(key);
+                    else localStorage.setItem(key, previous);
                 } catch {}
-            }, 3000);
+            }
+        };
+        reloadTwitchPlayer.restoreStagedSettings = restore;
+        try {
+            if (localStorageHookFailed && player.core?.state) {
+                stage('video-muted', JSON.stringify({default: player.core.state.muted}));
+                stage('volume', String(player.core.state.volume));
+            }
+            if (player.core?.state?.quality?.group) {
+                stage('video-quality', JSON.stringify({default: player.core.state.quality.group}));
+            }
+        } catch {}
+        try {
+            playerState.setSrc({ isNewMediaPlayerInstance: true, refreshAccessToken: true });
+            player.play()?.catch?.(() => {});
+        } catch (error) {
+            restore();
+            throw error;
         }
+        setTimeout(restore, 3000);
     }
     function getTASDiagnostics() {
         const state = window.__tasDiagnostics;
@@ -2054,7 +2009,7 @@
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.98');
+        initializeTASControls('video-swap-new', '1.101');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
@@ -2126,6 +2081,11 @@
                 }
                 return realGetItem.apply(this, arguments);
             }, 'getItem');
+            const realRemoveItem = localStorage.removeItem;
+            localStorage.removeItem = maskAsNative(function(key) {
+                realRemoveItem.apply(this, arguments);
+                if (cachedValues.has(key)) cachedValues.set(key, null);
+            }, 'removeItem');
             if (localStorage.getItem === realGetItem) {
                 // These hooks are useful to preserve player state on player reload
                 // Firefox doesn't allow hooking of localStorage functions but chrome does

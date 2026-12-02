@@ -206,6 +206,18 @@ for (const file of files) {
         assert.equal(h.context.playerBufferState.userPauseIntent, false);
     });
 
+    test('synthetic resilience: ' + file + ' does not refresh when an ad begins during the pending refresh', () => {
+        const h = recoveryHarness(file);
+        h.context.document.hidden = true;
+        h.context.doTwitchPlayerTask(false, true, 'background-freeze');
+        h.advance(12500);
+        assert.equal(h.reloads.length, 2);
+        assert.notEqual(h.context.doTwitchPlayerTask.pageRefreshTimer, null);
+        h.context.playerBufferState.inAdBreak = true;
+        h.advance(3000);
+        assert.deepEqual(h.pageRefreshes, []);
+    });
+
     test('synthetic resilience: ' + file + ' opt-in page fallback waits for both failures and another stalled window', () => {
         const h = recoveryHarness(file);
         h.storage.set('twitchAdSolutions_pageRefreshFallback', 'true');

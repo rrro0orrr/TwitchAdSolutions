@@ -1,3 +1,11 @@
+## v68.5.57 (2026-12-02)
+
+- Cancel pending VAFT tab refreshes when an ad break starts and document the background recovery exception to the refresh setting.
+- Keep Video Swap recovery from changing unrelated video elements or overwriting newer playback preferences.
+- Preserve the active version marker when legacy Strip skips initialization and archive its install listing.
+- Return the native response when the Brave Fix userscript retry fails.
+- Versions: vaft 68.5.57 (internal 142); video-swap-new 1.101 (internal 69); strip 1.15 (internal 32); Brave Fix userscript 1.3.6 (internal 10).
+
 ## v68.5.56 (2026-12-02)
 
 - Stop background-freeze recovery when the worker reports that an ad break has started. A hidden-tab stall can trigger a player reload just before midroll detection; continuing the background recovery during the break competes with ad-break handling and the end-of-break reset.

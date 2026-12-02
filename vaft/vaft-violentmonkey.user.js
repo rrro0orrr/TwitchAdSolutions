@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft - Violentmonkey test)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.56
+// @version      68.5.57
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 141;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 142;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'Violentmonkey';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -568,6 +568,10 @@
                             }
                         }
                         playerBufferState.inAdBreak = !!e.data.hasAds;
+                        if (playerBufferState.inAdBreak) {
+                            clearTimeout(doTwitchPlayerTask.pageRefreshTimer);
+                            doTwitchPlayerTask.pageRefreshTimer = null;
+                        }
                         playerBufferState.activeBackupPlayerType = e.data.hasAds ? (e.data.activeBackupPlayerType || null) : null;
                         // Clear drift catch-up when ads start — don't run 1.1x during ad handling
                         if (e.data.hasAds && (driftCatchUpInterval || driftCatchUpTimeout)) {
@@ -3360,7 +3364,7 @@
                 && doTwitchPlayerTask.latestRecovery === request && !doTwitchPlayerTask.recovery
                 && latest?.state?.props?.content?.type === 'live'
                 && latest.player?.getHTMLVideoElement?.() === video && !latest.player.isPaused()
-                && !playerBufferState.userPauseIntent && !document.pictureInPictureElement
+                && !playerBufferState.inAdBreak && !playerBufferState.userPauseIntent && !document.pictureInPictureElement
                 && !video.ended && !video.seeking && Number.isFinite(video.currentTime)
                 && Math.abs(video.currentTime - position) <= 0.05;
         };
@@ -3979,7 +3983,7 @@
         ];
         if (script === 'vaft') definitions.push(
             ['blockClientSideAds', 'Block client-side ads', true, 'boolean', 'Fails Twitch ad-server requests and removes the playlist cue for separate ad videos. Turn off if streams misbehave.'],
-            ['pageRefreshFallback', 'Refresh the page if player recovery fails', false, 'boolean', 'Last resort after two failed player resets and another 3 seconds without progress. At most once every 5 minutes per tab. May trigger another ad and interrupt chat.'],
+            ['pageRefreshFallback', 'Allow page refresh after other recovery failures', false, 'boolean', 'Background-freeze recovery can refresh even when this is off. A refresh requires two failed player resets and another 3 seconds without progress. At most once every 5 minutes per tab.'],
             ['driftCorrectionRate', 'Catch-up playback speed', 1.1, [0, 2, 0.05], '0 disables catch-up.'],
             ['preferLowQualityBackup', 'Allow low-quality backup recovery', true, 'boolean'],
             ['backupSwapFirst', 'Try backup streams before stripping', true, 'boolean'],

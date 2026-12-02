@@ -288,7 +288,7 @@ for (const script of scripts) {
             await page.getByRole('button', { name: 'Ad blocker settings', exact: true }).click();
             const dialog = page.getByRole('dialog');
             await dialog.getByText('Advanced recovery settings', { exact: true }).click();
-            const fallback = dialog.getByLabel('Refresh the page if player recovery fails', { exact: true });
+            const fallback = dialog.getByLabel('Allow page refresh after other recovery failures', { exact: true });
             await expect(fallback).not.toBeChecked();
             await fallback.check();
             await dialog.getByRole('button', { name: 'Save settings', exact: true }).click();
