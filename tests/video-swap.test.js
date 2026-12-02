@@ -60,4 +60,33 @@ for (const file of files) {
         current.dispatchEvent(new Event('error'));
         assert.deepEqual(reloads, [[false, 'early'], [false]]);
     });
+    test('synthetic resilience: backup merge handles regex metacharacters in playlist URLs in ' + file, async () => {
+        const original = 'https://cdn.invalid/original.m3u8';
+        const backup = 'https://cdn.invalid/variant(a).m3u8';
+        const videoAttributes = '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.B0"';
+        const backupAttributes = '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,CODECS="avc1.4d401f"';
+        const media = '#EXTM3U\n#EXTINF:2,\nhttps://cdn.invalid/segment.ts\n';
+        const context = createScriptContext(readScript(file), {
+            URL, console: { log() {}, error() {} }, postMessage() {}
+        });
+        context.getAccessToken = async () => Response.json({
+            streamPlaybackAccessToken: { signature: 'fixture', value: 'fixture' }
+        });
+        const stream = context.createStreamInfo('fixture', '');
+        stream.Encodings = ['#EXTM3U', videoAttributes, original].join('\n');
+        context.setStreamInfoUrls(stream, stream.Encodings);
+
+        const result = await context.onFoundAd(stream, '#EXTM3U', false, async url => {
+            if (url === backup) return new Response(media);
+            assert.equal(new URL(url).hostname, 'usher.ttvnw.net');
+            return new Response(['#EXTM3U', backupAttributes, backup].join('\n'));
+        }, original, stream.Urls.get(original));
+
+        assert.equal(result, media);
+        assert.ok(stream.BackupEncodings, 'backup playlist should be selected');
+        assert.ok(stream.BackupEncodings.includes(backup), 'backup variant URL should be retained');
+        assert.ok(stream.BackupEncodings.includes('CODECS="avc1.4d401f"'),
+            'matching STREAM-INF attributes should be found and used');
+    });
+
 }
