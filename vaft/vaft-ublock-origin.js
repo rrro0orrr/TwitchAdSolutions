@@ -3268,8 +3268,9 @@ twitch-videoad.js text/javascript
     const iosSoftReload = isAppleTouchDevice && (function() {
         try { return localStorage.getItem('twitchAdSolutions_iosSoftReload') !== 'false'; } catch { return true; }
     })();
-    function schedulePageRefreshFallback(request) {
+    function schedulePageRefreshFallback(request, force = false) {
         const enabled = () => {
+            if (force) return true;
             try { return localStorage.getItem('twitchAdSolutions_pageRefreshFallback') === 'true'; }
             catch { return false; }
         };
@@ -3457,7 +3458,7 @@ twitch-videoad.js text/javascript
                 if (!success && reason === 'timeout' && attempt >= 2) {
                     // Lets the ad-backup stall watch retry once the player has had time to settle.
                     playerBufferState.recoveryFailedAt = Date.now();
-                    schedulePageRefreshFallback(request);
+                    schedulePageRefreshFallback(request, reloadKind === 'background-freeze');
                 }
             };
             request.isCurrent = isCurrent;
