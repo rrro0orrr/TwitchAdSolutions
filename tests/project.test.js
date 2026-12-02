@@ -12,7 +12,11 @@ const canonical = node => JSON.stringify(node, function(key, value) {
     if (['start', 'end', 'raw'].includes(key)) return undefined;
     // uBlock builds use the equivalent {0,} spelling to avoid a parser-sensitive */ sequence.
     if (key === 'regex' && value && typeof value.pattern === 'string') {
-        return { ...value, pattern: value.pattern.replace(/\\[\\^:\\n\\]\\*$/, '[^:\\n]{0,}') };
+        const trailingClass = '[^:\\n]*';
+        const normalizedPattern = value.pattern.endsWith(trailingClass)
+            ? value.pattern.slice(0, -trailingClass.length) + '[^:\\n]{0,}'
+            : value.pattern;
+        return { ...value, pattern: normalizedPattern };
     }
     // The parsed worker is compared separately because template comments are string values.
     if (this.type === 'VariableDeclarator' && this.id.name === 'newBlobStr' && key === 'init') return { type: 'SerializedWorker' };
