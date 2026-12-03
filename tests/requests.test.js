@@ -185,3 +185,58 @@ test('synthetic resilience: strip rewrites only valid Twitch GQL requests', asyn
     await window.fetch('https://gql.twitch.tv/gql');
     assert.equal(calls.length, 10);
 });
+
+for (const file of mainFiles) {
+    test('synthetic resilience: forwards malformed playback token bodies in ' + file, async () => {
+        const calls = [];
+        const window = { fetch: async (...args) => { calls.push(args); return new Response('{}'); } };
+        const context = harness(file, { window });
+        context.postTwitchWorkerMessage = () => {};
+        context.hookFetch();
+        const body = '{"operationName":"PlaybackAccessToken"';
+        const url = 'https://gql.twitch.tv/gql';
+        await window.fetch(url, { method: 'POST', body });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0][0], url);
+        assert.equal(calls[0][1].body, body);
+    });
+
+    test('synthetic resilience: expires cached recovery playlists in ' + file, () => {
+        let now = 100000;
+        const context = harness(file, { Date: class extends Date { static now() { return now; } } });
+        const stream = context.createStreamInfo('fixture', '', '');
+        const live = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2,live\nhttps://fixture.invalid/cached.ts\n';
+        const ads = '#EXTM3U\n#EXTINF:2,ad\nhttps://fixture.invalid/stitched-ad.ts\n';
+        context.stripAdSegments(live, false, stream);
+        now += 30000;
+        assert.ok(context.stripAdSegments(ads, false, stream).includes('cached.ts'));
+        now++;
+        assert.ok(!context.stripAdSegments(ads, false, stream).includes('cached.ts'));
+        assert.equal(stream.RecoverySegments.length, 0);
+        assert.equal(stream.RecoveryM3U8, null);
+        assert.equal(stream.RecoveryStartSeq, undefined);
+    });
+}
+
+for (const file of mainFiles.filter(file => file.startsWith('video-swap-new'))) {
+    test('synthetic resilience: retains the latest paused stream when pruning in ' + file, () => {
+        const now = 10000000;
+        const context = harness(file, { Date: class extends Date { static now() { return now; } } });
+        const old = context.createStreamInfo('old', '');
+        const paused = context.createStreamInfo('paused', '');
+        const oldUrl = 'https://fixture.invalid/old.m3u8';
+        const sharedUrl = 'https://fixture.invalid/shared.m3u8';
+        const variant = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n';
+        old.LastSeenAt = now - context.StreamInfoMaxAgeMs - 2000;
+        paused.LastSeenAt = old.LastSeenAt + 1000;
+        Object.assign(context.StreamInfos, { old, paused });
+        context.setStreamInfoUrls(old, variant + oldUrl + '\n' + variant + sharedUrl);
+        context.setStreamInfoUrls(paused, variant + sharedUrl);
+        context.pruneStreamInfos();
+
+        assert.equal(context.StreamInfos.old, undefined);
+        assert.equal(context.StreamInfosByUrl[oldUrl], undefined);
+        assert.equal(context.StreamInfos.paused, paused);
+        assert.equal(context.StreamInfosByUrl[sharedUrl], paused);
+    });
+}

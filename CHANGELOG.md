@@ -1,4 +1,4 @@
-## Unreleased
+## v68.5.58 (2026-12-03)
 
 - Fail open to the original playlist if ad-processing code throws; preserve rejections for network failures, player aborts, and strip's blank-segment substitution.
 - Keep cached player settings current when same-tab writes (including FFZ scroll-wheel volume) bypass `localStorage.setItem`.
@@ -6,6 +6,10 @@
 - Add the opt-in `twitchAdSolutions_liveMarkerBreakEnd=true` rule to end an ad break after Twitch marks live content behind the held ad segments.
 - Keep VAFT backup preferences, FFZ autoplay recovery, and cross-tab player settings in sync.
 - Pass the selected Video Swap player type to its playback-token request helper.
+- Expire VAFT and Video Swap recovery playlists and segment metadata after 30 seconds.
+- Reuse Video Swap’s cached backup when the last available player type succeeds.
+- Forward malformed playback-token requests unchanged in VAFT and Video Swap.
+- Keep the latest paused Video Swap stream registered while pruning older streams.
 
 ## v68.5.57 (2026-12-02)
 
