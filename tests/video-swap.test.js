@@ -152,3 +152,63 @@ for (const file of files) {
         }
     });
 }
+
+for (const file of files) {
+    test('synthetic resilience: selects and reuses a backup through the shipped playlist flow in ' + file, async () => {
+        const original = 'https://cdn.invalid/original.m3u8';
+        const attributes = '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720';
+        const clean = '#EXTM3U\n#EXTINF:2,live\nhttps://cdn.invalid/live.ts\n';
+        const marked = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad"\n#EXTINF:2,ad\nhttps://cdn.invalid/ad.ts\n';
+        const attempts = [];
+        const reloads = [];
+        const pendingFetchRequests = new Map();
+        const context = createScriptContext(readScript(file), {
+            URL, console: { log() {}, error() {} }, pendingFetchRequests,
+            fetch: async () => new Response(),
+            gql_device_id: 'fixture', AuthorizationHeader: '', ClientIntegrityHeader: '',
+            postMessage(message) {
+                if (message.key === 'UboReloadPlayer') reloads.push(message);
+                if (message.key !== 'FetchRequest') return;
+                const request = message.value;
+                assert.equal(request.url, 'https://gql.twitch.tv/gql');
+                const body = JSON.parse(request.options.body);
+                assert.equal(body.variables.login, 'fixture');
+                const type = body.variables.playerType;
+                attempts.push(type);
+                const pending = pendingFetchRequests.get(request.id);
+                clearTimeout(pending.timeoutId);
+                pendingFetchRequests.delete(request.id);
+                pending.resolve(Response.json({
+                    data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } }
+                }));
+            }
+        });
+        const stream = context.createStreamInfo('fixture', '');
+        stream.Encodings = ['#EXTM3U', attributes, original].join('\n');
+        context.setStreamInfoUrls(stream, stream.Encodings);
+        const selected = 'https://cdn.invalid/mobile_web.m3u8';
+        const masters = [];
+        const fetchPlaylist = async url => {
+            const parsed = new URL(url);
+            if (parsed.hostname === 'usher.ttvnw.net') {
+                assert.match(parsed.pathname, /\/channel\/hls\/fixture\.m3u8$/);
+                assert.equal(parsed.searchParams.get('sig'), 'fixture');
+                const type = parsed.searchParams.get('token');
+                masters.push(type);
+                return new Response(['#EXTM3U', attributes, 'https://cdn.invalid/' + type + '.m3u8'].join('\n'));
+            }
+            return new Response(url === selected ? clean : marked);
+        };
+
+        assert.equal(await context.processM3U8(original, marked, fetchPlaylist), clean);
+        assert.deepEqual(attempts, ['popout', 'mobile_web']);
+        assert.deepEqual(masters, attempts);
+        assert.equal(context.StreamInfosByUrl[selected], stream);
+        assert.equal(stream.Urls.get(selected).Resolution, '1280x720');
+        assert.equal(stream.BackupEncodings.trimEnd().split('\n').at(-1), selected);
+        assert.equal(await context.processM3U8(original, marked, fetchPlaylist), clean);
+        assert.deepEqual(attempts, ['popout', 'mobile_web']);
+        assert.deepEqual(masters, attempts);
+        assert.equal(reloads.length, 1);
+    });
+}

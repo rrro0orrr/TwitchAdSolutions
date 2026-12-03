@@ -4,6 +4,8 @@
 - Keep cached player settings current when same-tab writes (including FFZ scroll-wheel volume) bypass `localStorage.setItem`.
 - Resume replacement video elements after reload when FFZ's audio compressor is active.
 - Add the opt-in `twitchAdSolutions_liveMarkerBreakEnd=true` rule to end an ad break after Twitch marks live content behind the held ad segments.
+- Keep VAFT backup preferences, FFZ autoplay recovery, and cross-tab player settings in sync.
+- Pass the selected Video Swap player type to its playback-token request helper.
 
 ## v68.5.57 (2026-12-02)
 

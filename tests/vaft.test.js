@@ -1457,6 +1457,20 @@ for (const file of files) {
         }
     });
 
+    test('synthetic resilience: ' + file + ' only pins a clean post-reload backup', async () => {
+        for (const hasAds of [true, false]) {
+            const { context, now, tokens, realFetch } = backupHarness(hasAds ? ['site'] : []);
+            const { url, stream } = registerStream(context, {
+                IsShowingAd: true, HasConfirmedAdAttrs: true, LastPlayerReload: now - 100,
+                PinnedBackupPlayerType: 'popout', LastCommittedBackupPlayerType: 'site'
+            });
+            await context.processM3U8(url, marked, realFetch);
+            assert.deepEqual(tokens, ['site']);
+            assert.equal(stream.ActiveBackupPlayerType, 'site');
+            assert.equal(stream.PinnedBackupPlayerType, hasAds ? 'popout' : 'site');
+        }
+    });
+
     test('synthetic resilience: ' + file + ' keeps the preferred backup type right after a player reload', async () => {
         for (const [values, expected] of [
             [{ PinnedBackupPlayerType: 'popout' }, 'popout'],
@@ -1503,5 +1517,66 @@ for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaf
         assert.equal(stream.AdSegmentsSeenThisBreak, true);
         await context.processM3U8(url, marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n', null);
         assert.equal(stream.AdSegmentsSeenThisBreak, true);
+    });
+}
+
+for (const file of files) {
+    test('synthetic resilience: ' + file + ' restores replacement autoplay on pause or playback', () => {
+        for (const originalAutoplay of [false, true]) {
+            for (const finish of ['pause', 'playing']) {
+                let tick;
+                let stopped = false;
+                const playerBufferState = { userPauseIntent: false };
+                const { context } = harness(file, {
+                    playerBufferState,
+                    setInterval(callback) { tick = callback; return 1; },
+                    clearInterval() { stopped = true; }
+                });
+                const oldVideo = { _ffz_compressor: true, paused: false };
+                const replacement = Object.assign(new EventTarget(), {
+                    paused: true, readyState: 1, autoplay: originalAutoplay
+                });
+                context.getPlayerVideoElement = () => replacement;
+                assert.equal(context.armFfzCompressorResume(oldVideo), true);
+                tick();
+                assert.equal(replacement.autoplay, true);
+                if (finish === 'pause') {
+                    playerBufferState.userPauseIntent = true;
+                    tick();
+                    assert.equal(stopped, true);
+                } else {
+                    replacement.dispatchEvent(new Event('playing'));
+                }
+                assert.equal(replacement.autoplay, originalAutoplay);
+            }
+        }
+    });
+
+    test('synthetic resilience: ' + file + ' keeps cached player settings current across tabs', () => {
+        const values = new Map([['volume', '0.8'], ['video-quality', 'source']]);
+        const localStorage = {
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => values.set(key, value)
+        };
+        const window = new EventTarget();
+        const { context } = harness(file, {
+            localStorage, window,
+            document: { getElementById: () => null, addEventListener() {} }
+        });
+        context.initializeTASControls = () => {};
+        context.onContentLoaded();
+        const notify = (key, newValue) => window.dispatchEvent(Object.assign(new Event('storage'), {
+            key, newValue, storageArea: localStorage
+        }));
+
+        values.set('volume', '0.3');
+        notify('volume', '0.3');
+        assert.equal(localStorage.getItem('volume'), '0.3');
+        values.delete('volume');
+        notify('volume', null);
+        assert.equal(localStorage.getItem('volume'), null);
+        values.clear();
+        notify(null, null);
+        assert.equal(localStorage.getItem('video-quality'), null);
     });
 }

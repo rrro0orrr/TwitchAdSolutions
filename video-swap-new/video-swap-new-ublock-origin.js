@@ -1184,9 +1184,9 @@ twitch-videoad.js text/javascript
                 }
             }
         };
-        return gqlRequest(body);
+        return gqlRequest(body, playerType);
     }
-    function gqlRequest(body) {
+    function gqlRequest(body, playerType) {
         if (!gql_device_id) {
             gql_device_id = '';
             const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
