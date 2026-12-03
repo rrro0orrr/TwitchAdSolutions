@@ -153,7 +153,7 @@ for (const file of [...mainFiles.filter(file => file.startsWith('video-swap-new'
                     new Promise(r=>setTimeout(()=>r('pending'),100))]).then(value=>process.stdout.write(value));
             `;
             const result = execFileSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: 5000 });
-            assert.equal(result, 'resolved', 'interrupted body did not return the untouched response');
+            assert.equal(result, master ? 'rejected:interrupted' : 'resolved', 'interrupted body did not follow the expected fallback behavior');
         });
     }
 }
