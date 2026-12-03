@@ -1172,21 +1172,23 @@ for (const file of files) {
         }
     });
 
-    test('synthetic resilience: ' + file + ' rejects media and master playlist failures', async () => {
+    test('synthetic resilience: ' + file + ' serves untouched media and master playlists when processing fails', async () => {
         for (const url of ['https://fixture.invalid/live.m3u8', 'https://usher.ttvnw.net/api/channel/hls/fixture.m3u8?token=fixture']) {
             const bodyError = new Error('fixture body failed');
-            const { context } = harness(file, { fetch: async () => ({ status: 200, text: async () => { throw bodyError; } }) });
+            const untouched = { status: 200, text: async () => { throw bodyError; } };
+            const { context } = harness(file, { fetch: async () => untouched });
             context.hookWorkerFetch();
-            await assert.rejects(context.fetch(url), bodyError);
+            assert.equal(await context.fetch(url), untouched);
         }
-        const { context } = harness(file, { fetch: async () => new Response(clean) });
+        const untouched = new Response(clean);
+        const { context } = harness(file, { fetch: async () => untouched });
         context.processM3U8 = async () => { throw new Error('fixture parser failed'); };
         context.hookWorkerFetch();
-        await assert.rejects(context.fetch('https://fixture.invalid/live.m3u8'), /fixture parser failed/);
+        assert.equal(await context.fetch('https://fixture.invalid/live.m3u8'), untouched);
         const response = new Response('unavailable', { status: 503 });
         const failed = harness(file, { fetch: async () => response }).context;
         failed.hookWorkerFetch();
-        assert.equal(await failed.fetch('https://fixture.invalid/live.m3u8'), response);
+        assert.equal((await failed.fetch('https://fixture.invalid/live.m3u8')).status, response.status);
     });
 
     test('synthetic resilience: ' + file + ' forwards GQL fetch inputs and captures every supported header format', async () => {

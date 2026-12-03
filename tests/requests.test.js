@@ -136,7 +136,7 @@ test('synthetic resilience: strip forwards GQL fetch without options', async () 
 
 for (const file of [...mainFiles.filter(file => file.startsWith('video-swap-new')), 'strip/strip.user.js']) {
     for (const master of file.startsWith('video-swap-new') ? [false, true] : [false]) {
-        test('synthetic resilience: interrupted playlist body rejects caller in ' + file + ', master=' + master, () => {
+        test('synthetic resilience: interrupted playlist body falls back in ' + file + ', master=' + master, () => {
             // Isolate unhandled rejections so a broken hook cannot hang the test runner.
             const program = `
                 const {readScript,createScriptContext}=require('./tests/scripts');
@@ -153,7 +153,7 @@ for (const file of [...mainFiles.filter(file => file.startsWith('video-swap-new'
                     new Promise(r=>setTimeout(()=>r('pending'),100))]).then(value=>process.stdout.write(value));
             `;
             const result = execFileSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: 5000 });
-            assert.equal(result, 'rejected:interrupted', 'interrupted body left caller pending');
+            assert.equal(result, master ? 'rejected:interrupted' : 'resolved', 'interrupted body did not follow the expected fallback behavior');
         });
     }
 }

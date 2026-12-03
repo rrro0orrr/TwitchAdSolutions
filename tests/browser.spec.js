@@ -636,7 +636,7 @@ for (const script of scripts) {
             expect(result.resolutions).toBe(2);
             expect(result.media).toContain('#fixture-processed');
             expect(result.query).toContain('#fixture-processed');
-            expect(result.rejected).toBe(true);
+            expect(result.rejected).toBe(false);
         });
     }
 

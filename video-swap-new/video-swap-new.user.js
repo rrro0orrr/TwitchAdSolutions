@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      1.101
+// @version      1.102
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 69;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 70;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'userscript';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1035,6 +1035,17 @@
     function hookWorkerFetch() {
         console.log('[AD DEBUG] hookWorkerFetch (video-swap-new)');
         const realFetch = fetch;
+        // If playlist rewriting fails, return the untouched response so playback can continue.
+        // A failed player request or network error remains a rejection.
+        let playlistProcessingFailures = 0;
+        const servePlaylistUnmodified = function(err, response, resolve, reject) {
+            if (err && err.name === 'AbortError') { reject(err); return; }
+            playlistProcessingFailures++;
+            if (playlistProcessingFailures === 1 || playlistProcessingFailures % 30 === 0) {
+                console.log('[AD DEBUG] Playlist processing failed, served it unmodified so playback continues: ' + (err && err.message ? err.message : err) + ' | ' + playlistProcessingFailures + ' this session');
+            }
+            resolve(response);
+        };
         fetch = async function(url, options) {
             if (typeof url === 'string') {
                 if (AdSegmentCache.has(url)) {
@@ -1064,7 +1075,9 @@
                             }
                         };
                         realFetch(url, options).then(function(response) {
-                            return processAfter(response);
+                            return processAfter((function() { const copy = response.clone ? response.clone() : response; if (response.url && !copy.url) Object.defineProperty(copy, 'url', {value: response.url}); return copy; })())['catch'](function(err) {
+                                servePlaylistUnmodified(err, response, resolve, reject);
+                            });
                         })['catch'](function(err) {
                             const errMsg = String(err?.message || err);
                             if (err?.name !== 'AbortError' && !/cancel|abort/i.test(errMsg)) console.log('fetch hook err ' + err);
@@ -2064,19 +2077,37 @@
                 'persistenceEnabled',// Mini Player
             ];
             const cachedValues = new Map();
+            const syncedRealValues = new Map();
+            const loggedBypassKeys = new Set();
             for (let i = 0; i < keysToCache.length; i++) {
-                cachedValues.set(keysToCache[i], localStorage.getItem(keysToCache[i]));
+                const initial = localStorage.getItem(keysToCache[i]);
+                cachedValues.set(keysToCache[i], initial);
+                syncedRealValues.set(keysToCache[i], initial);
             }
             const realSetItem = localStorage.setItem;
+            const realGetItem = localStorage.getItem;
             localStorage.setItem = maskAsNative(function(key, value) {
                 if (cachedValues.has(key)) {
                     cachedValues.set(key, value);
                 }
                 realSetItem.apply(this, arguments);
+                if (syncedRealValues.has(key)) {
+                    try { syncedRealValues.set(key, realGetItem.call(this, key)); } catch {}
+                }
             }, 'setItem');
-            const realGetItem = localStorage.getItem;
             localStorage.getItem = maskAsNative(function(key) {
                 if (cachedValues.has(key)) {
+                    try {
+                        const real = realGetItem.call(this, key);
+                        if (real !== syncedRealValues.get(key)) {
+                            syncedRealValues.set(key, real);
+                            cachedValues.set(key, real);
+                            if (!loggedBypassKeys.has(key)) {
+                                loggedBypassKeys.add(key);
+                                console.log('[AD DEBUG] Player setting "' + key + '" was changed without setItem (e.g. FFZ scroll-wheel volume) — using the new value');
+                            }
+                        }
+                    } catch {}
                     return cachedValues.get(key);
                 }
                 return realGetItem.apply(this, arguments);
@@ -2084,8 +2115,23 @@
             const realRemoveItem = localStorage.removeItem;
             localStorage.removeItem = maskAsNative(function(key) {
                 realRemoveItem.apply(this, arguments);
+                if (syncedRealValues.has(key)) {
+                    try { syncedRealValues.set(key, realGetItem.call(this, key)); } catch {}
+                }
                 if (cachedValues.has(key)) cachedValues.set(key, null);
             }, 'removeItem');
+            window.addEventListener('storage', (e) => {
+                try {
+                    if (e.storageArea && e.storageArea !== localStorage) return;
+                    if (e.key === null) {
+                        for (const k of syncedRealValues.keys()) {
+                            syncedRealValues.set(k, realGetItem.call(localStorage, k));
+                        }
+                    } else if (syncedRealValues.has(e.key)) {
+                        syncedRealValues.set(e.key, e.newValue);
+                    }
+                } catch {}
+            });
             if (localStorage.getItem === realGetItem) {
                 // These hooks are useful to preserve player state on player reload
                 // Firefox doesn't allow hooking of localStorage functions but chrome does

@@ -1,3 +1,10 @@
+## Unreleased
+
+- Fail open to the original playlist if ad-processing code throws; preserve rejections for network failures, player aborts, and strip's blank-segment substitution.
+- Keep cached player settings current when same-tab writes (including FFZ scroll-wheel volume) bypass `localStorage.setItem`.
+- Resume replacement video elements after reload when FFZ's audio compressor is active.
+- Add the opt-in `twitchAdSolutions_liveMarkerBreakEnd=true` rule to end an ad break after Twitch marks live content behind the held ad segments.
+
 ## v68.5.57 (2026-12-02)
 
 - Cancel pending VAFT tab refreshes when an ad break starts and document the background recovery exception to the refresh setting.
