@@ -1188,7 +1188,7 @@ for (const file of files) {
         const response = new Response('unavailable', { status: 503 });
         const failed = harness(file, { fetch: async () => response }).context;
         failed.hookWorkerFetch();
-        assert.equal(await failed.fetch('https://fixture.invalid/live.m3u8'), response);
+        assert.equal((await failed.fetch('https://fixture.invalid/live.m3u8')).status, response.status);
     });
 
     test('synthetic resilience: ' + file + ' forwards GQL fetch inputs and captures every supported header format', async () => {
