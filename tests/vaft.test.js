@@ -630,6 +630,7 @@ for (const file of files) {
                 context.EarlyReloadPollThreshold = threshold;
                 const { url, stream } = registerStream(context, {
                     IsShowingAd: true, CsaiOnlyThisBreak: sticky,
+                    RecoverySegmentsAt: Date.now(),
                     RecoverySegments: Array.from({ length: cacheSize }, (_, index) => ({
                         extinf: '#EXTINF:2.000,live', url: 'https://fixture.invalid/cached-' + index + '.ts'
                     }))

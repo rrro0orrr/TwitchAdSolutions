@@ -217,6 +217,7 @@
             IsStrippingAdSegments: false,
             NumStrippedAdSegments: 0,
             RecoverySegments: [],
+            RecoverySegmentsAt: 0,
             RecoveryM3U8: null,
             RecoveryStartSeq: undefined,// Original media sequence of the first cached live segment
             FreezeStartedAt: 0,
@@ -1346,6 +1347,7 @@
             let first = liveSegments.length - 1;
             while (first > 0 && liveSegments[first].number === liveSegments[first - 1].number + 1) first--;
             streamInfo.RecoverySegments = liveSegments.slice(Math.max(first, liveSegments.length - 6));
+            streamInfo.RecoverySegmentsAt = Date.now();
             const start = streamInfo.RecoverySegments[0];
             const end = streamInfo.RecoverySegments[streamInfo.RecoverySegments.length - 1];
             const seq = Number((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || 0);
@@ -1373,6 +1375,14 @@
         // content vs the thin per-segment recovery cache. Falls back to the per-segment
         // cache if the snapshot is stale or missing.
         if (hasStrippedAdSegments && liveSegments.length === 0) {
+            // Cached media URLs may no longer load after a long break or pause.
+            if (streamInfo.RecoverySegments?.length &&
+                (!streamInfo.RecoverySegmentsAt || Date.now() - streamInfo.RecoverySegmentsAt > 30000)) {
+                streamInfo.RecoverySegments = [];
+                streamInfo.RecoverySegmentsAt = 0;
+                streamInfo.RecoveryM3U8 = null;
+                streamInfo.RecoveryStartSeq = undefined;
+            }
             streamInfo.ConsecutiveAllStrippedPolls = (streamInfo.ConsecutiveAllStrippedPolls || 0) + 1;
             streamInfo.TotalAllStrippedPolls = (streamInfo.TotalAllStrippedPolls || 0) + 1;
             if (!streamInfo.FreezeStartedAt) streamInfo.FreezeStartedAt = Date.now();
@@ -3997,7 +4007,10 @@
                     }
                     if (ForceAccessTokenPlayerType && typeof init?.body === 'string' && init.body.includes('PlaybackAccessToken')) {
                         let replacedPlayerType = '';
-                        const newBody = JSON.parse(init.body);
+                        let newBody = null;
+                        try { newBody = JSON.parse(init.body); } catch {
+                            // Forward an unparseable request body unchanged.
+                        }
                         // Twitch opens a small picture-by-picture player during ad breaks so the stream
                         // keeps playing beside the ad. Its own token type carries no ads; forcing it to
                         // ForceAccessTokenPlayerType handed that box a full, ad-laden stream (the main

@@ -154,7 +154,7 @@ for (const file of files) {
 }
 
 for (const file of files) {
-    test('synthetic resilience: selects and reuses a backup through the shipped playlist flow in ' + file, async () => {
+    test('synthetic resilience: selects and reuses the last backup through the shipped playlist flow in ' + file, async () => {
         const original = 'https://cdn.invalid/original.m3u8';
         const attributes = '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720';
         const clean = '#EXTM3U\n#EXTINF:2,live\nhttps://cdn.invalid/live.ts\n';
@@ -186,7 +186,7 @@ for (const file of files) {
         const stream = context.createStreamInfo('fixture', '');
         stream.Encodings = ['#EXTM3U', attributes, original].join('\n');
         context.setStreamInfoUrls(stream, stream.Encodings);
-        const selected = 'https://cdn.invalid/mobile_web.m3u8';
+        const selected = 'https://cdn.invalid/embed.m3u8';
         const masters = [];
         const fetchPlaylist = async url => {
             const parsed = new URL(url);
@@ -201,13 +201,13 @@ for (const file of files) {
         };
 
         assert.equal(await context.processM3U8(original, marked, fetchPlaylist), clean);
-        assert.deepEqual(attempts, ['popout', 'mobile_web']);
+        assert.deepEqual(attempts, ['popout', 'mobile_web', 'embed']);
         assert.deepEqual(masters, attempts);
         assert.equal(context.StreamInfosByUrl[selected], stream);
         assert.equal(stream.Urls.get(selected).Resolution, '1280x720');
         assert.equal(stream.BackupEncodings.trimEnd().split('\n').at(-1), selected);
         assert.equal(await context.processM3U8(original, marked, fetchPlaylist), clean);
-        assert.deepEqual(attempts, ['popout', 'mobile_web']);
+        assert.deepEqual(attempts, ['popout', 'mobile_web', 'embed']);
         assert.deepEqual(masters, attempts);
         assert.equal(reloads.length, 1);
     });

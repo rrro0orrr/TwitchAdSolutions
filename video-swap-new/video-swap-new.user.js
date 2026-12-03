@@ -116,6 +116,7 @@
             IsStrippingAdSegments: false,
             NumStrippedAdSegments: 0,
             RecoverySegments: [],
+            RecoverySegmentsAt: 0,
             RecoveryM3U8: null,
             RecoveryStartSeq: undefined,
             CleanPlaylistCount: 0,
@@ -142,12 +143,21 @@
     }
     function pruneStreamInfos() {
         const now = Date.now();
+        // A paused player may resume polling its existing URL without requesting a new master.
+        let newest = null;
+        for (const channelName in StreamInfos) {
+            const candidate = StreamInfos[channelName];
+            if (candidate?.LastSeenAt && (!newest || candidate.LastSeenAt >= newest.LastSeenAt)) {
+                newest = candidate;
+            }
+        }
         for (const channelName in StreamInfos) {
             const streamInfo = StreamInfos[channelName];
-            if (!streamInfo || !streamInfo.LastSeenAt || (now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs) {
-                if (streamInfo && streamInfo.Urls) {
-                    streamInfo.Urls.forEach((_, url) => { delete StreamInfosByUrl[url]; });
-                }
+            if (!streamInfo?.LastSeenAt ||
+                (streamInfo !== newest && now - streamInfo.LastSeenAt > StreamInfoMaxAgeMs)) {
+                streamInfo?.Urls?.forEach((_, url) => {
+                    if (StreamInfosByUrl[url] === streamInfo) delete StreamInfosByUrl[url];
+                });
                 delete StreamInfos[channelName];
             }
         }
@@ -505,15 +515,15 @@
                 playerTypes.unshift(streamInfo.PinnedBackupPlayerType);
             }
         }
-        if (streamInfo.BackupEncodingsStatus.size >= playerTypes.length) {
-            return textStr;
-        }
         if (streamInfo.BackupEncodings && !streamInfo.BackupEncodings.includes(url)) {
             const streamM3u8Url = getStreamUrlForResolution(streamInfo.BackupEncodings, resolutionInfo);
             const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, 8000, 'Backup playlist fetch');
             if (streamM3u8Response.status === 200) {
                 return await streamM3u8Response.text();
             }
+        }
+        if (streamInfo.BackupEncodingsStatus.size >= playerTypes.length) {
+            return textStr;
         }
         const backupSearchStart = Date.now();
         let backupPlayerTypeInfo = '';
@@ -770,6 +780,7 @@
             let first = liveSegments.length - 1;
             while (first > 0 && liveSegments[first].number === liveSegments[first - 1].number + 1) first--;
             streamInfo.RecoverySegments = liveSegments.slice(Math.max(first, liveSegments.length - 6));
+            streamInfo.RecoverySegmentsAt = Date.now();
             const start = streamInfo.RecoverySegments[0];
             const end = streamInfo.RecoverySegments[streamInfo.RecoverySegments.length - 1];
             const seq = Number((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || 0);
@@ -797,6 +808,14 @@
         // content vs the thin per-segment recovery cache. Falls back to the per-segment
         // cache if the snapshot is stale or missing.
         if (hasStrippedAdSegments && liveSegments.length === 0) {
+            // Cached media URLs may no longer load after a long break or pause.
+            if (streamInfo.RecoverySegments?.length &&
+                (!streamInfo.RecoverySegmentsAt || Date.now() - streamInfo.RecoverySegmentsAt > 30000)) {
+                streamInfo.RecoverySegments = [];
+                streamInfo.RecoverySegmentsAt = 0;
+                streamInfo.RecoveryM3U8 = null;
+                streamInfo.RecoveryStartSeq = undefined;
+            }
             streamInfo.ConsecutiveAllStrippedPolls = (streamInfo.ConsecutiveAllStrippedPolls || 0) + 1;
             // Early reload: if recovery cache is thin (<3 segments), fire on first poll;
             // otherwise wait for EarlyReloadPollThreshold polls (~10s).
@@ -1341,7 +1360,10 @@
                     }
                     if (OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE && typeof init?.body === 'string' && init.body.includes('PlaybackAccessToken')) {
                         let replacedPlayerType = '';
-                        const newBody = JSON.parse(init.body);
+                        let newBody = null;
+                        try { newBody = JSON.parse(init.body); } catch {
+                            // Forward an unparseable request body unchanged.
+                        }
                         if (Array.isArray(newBody)) {
                             for (let i = 0; i < newBody.length; i++) {
                                 if (newBody[i]?.operationName?.includes('PlaybackAccessToken') && newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE) {

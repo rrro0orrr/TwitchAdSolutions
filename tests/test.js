@@ -280,6 +280,7 @@ const allAdM3u8 = [
 streamInfo = {
     NumStrippedAdSegments: 0,
     IsStrippingAdSegments: false,
+    RecoverySegmentsAt: Date.now(),
     RecoverySegments: [
         { extinf: '#EXTINF:2.000,live', url: 'https://recovery-1.ts' },
         { extinf: '#EXTINF:2.000,live', url: 'https://recovery-2.ts' }
