@@ -710,7 +710,7 @@ twitch-videoad.js text/javascript
                             }
                         };
                         realFetch(fetchInput(url), options).then(function(response) {
-                            return processAfter(response.clone ? response.clone() : response)['catch'](function(err) {
+                            return processAfter((function() { const copy = response.clone ? response.clone() : response; if (response.url && !copy.url) Object.defineProperty(copy, 'url', {value: response.url}); return copy; })())['catch'](function(err) {
                                 servePlaylistUnmodified(err, response, resolve, reject);
                             });
                         })['catch'](function(err) {
@@ -869,7 +869,7 @@ twitch-videoad.js text/javascript
                             }
                         };
                         realFetch(fetchInput(url), options).then(function(response) {
-                            return processAfter(response.clone ? response.clone() : response)['catch'](function(err) {
+                            return processAfter((function() { const copy = response.clone ? response.clone() : response; if (response.url && !copy.url) Object.defineProperty(copy, 'url', {value: response.url}); return copy; })())['catch'](function(err) {
                                 servePlaylistUnmodified(err, response, resolve, reject);
                             });
                         })['catch'](function(err) {
