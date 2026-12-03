@@ -740,7 +740,7 @@
                             }
                         };
                         realFetch(fetchInput(url), options).then(function(response) {
-                            return processAfter(response.clone())['catch'](function(err) {
+                            return processAfter(response.clone ? response.clone() : response)['catch'](function(err) {
                                 servePlaylistUnmodified(err, response, resolve, reject);
                             });
                         })['catch'](function(err) {
@@ -899,7 +899,7 @@
                             }
                         };
                         realFetch(fetchInput(url), options).then(function(response) {
-                            return processAfter(response.clone())['catch'](function(err) {
+                            return processAfter(response.clone ? response.clone() : response)['catch'](function(err) {
                                 servePlaylistUnmodified(err, response, resolve, reject);
                             });
                         })['catch'](function(err) {
