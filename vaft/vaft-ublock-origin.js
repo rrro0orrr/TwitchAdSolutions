@@ -2018,7 +2018,8 @@ twitch-videoad.js text/javascript
                     // different ad-laden Source type at the new last position instead — user
                     // gets a Source-tier ad-marked backup (strip+recovery path engages,
                     // freezes likely) instead of the intended 360p clean autoplay backup.
-                    if ((PinBackupPlayerType && backupPlayerType !== 'autoplay') || sourceQualityTypes.includes(backupPlayerType)) {
+                    if (!hasAdTags(backupM3u8) &&
+                        ((PinBackupPlayerType && backupPlayerType !== 'autoplay') || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
                     console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
@@ -3194,30 +3195,40 @@ twitch-videoad.js text/javascript
         // element is handled once.
         const startedAt = Date.now();
         let lastSeen = oldVideo;
+        let restoreAutoplay = null;
+        const stop = () => {
+            clearInterval(timer);
+            restoreAutoplay?.();
+        };
         const timer = setInterval(() => {
             try {
                 if (Date.now() - startedAt > 3000 || playerBufferState.userPauseIntent) {
-                    clearInterval(timer);
+                    stop();
                     return;
                 }
                 const cur = getPlayerVideoElement();
                 if (!cur || cur === lastSeen) {
                     return;
                 }
+                restoreAutoplay?.();
                 lastSeen = cur;
                 if (!cur.paused || cur.ended) {
                     return;
                 }
+                const originalAutoplay = cur.autoplay;
+                restoreAutoplay = () => {
+                    cur.removeEventListener('playing', restoreAutoplay);
+                    cur.autoplay = originalAutoplay;
+                    restoreAutoplay = null;
+                };
+                cur.addEventListener('playing', restoreAutoplay, { once: true });
                 cur.autoplay = true;
-                const clearAutoplay = () => { cur.autoplay = false; };
-                cur.addEventListener('playing', clearAutoplay, { once: true });
-                setTimeout(clearAutoplay, 5000);
                 if (cur.readyState >= 2) {
                     cur.play()?.catch?.(() => {});
                 }
                 console.log('[AD DEBUG] FFZ audio compressor replaced the player element on reload — set it to resume, as the old one was playing');
             } catch {
-                clearInterval(timer);
+                stop();
             }
         }, 100);
         return true;
@@ -4542,12 +4553,12 @@ twitch-videoad.js text/javascript
             window.addEventListener('storage', (e) => {
                 try {
                     if (e.storageArea && e.storageArea !== localStorage) return;
-                    if (e.key === null) {
-                        for (const k of syncedRealValues.keys()) {
-                            syncedRealValues.set(k, realGetItem.call(localStorage, k));
-                        }
-                    } else if (syncedRealValues.has(e.key)) {
-                        syncedRealValues.set(e.key, e.newValue);
+                    const keys = e.key === null ? cachedValues.keys() : [e.key];
+                    for (const key of keys) {
+                        if (!cachedValues.has(key)) continue;
+                        const value = realGetItem.call(localStorage, key);
+                        syncedRealValues.set(key, value);
+                        cachedValues.set(key, value);
                     }
                 } catch {}
             });
