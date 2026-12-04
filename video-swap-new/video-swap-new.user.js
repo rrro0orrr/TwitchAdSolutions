@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      1.102
+// @version      1.103
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 70;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 71;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'userscript';
     console.log('[AD DEBUG] TwitchAdSolutions video-swap-new v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -287,7 +287,7 @@
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
-                    ${fetchWithTimeout.toString()}
+                    ${fetchPlaylist.toString()}
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
                     ${setStreamInfoUrls.toString()}
@@ -480,19 +480,22 @@
             activeBackupPlayerType: streamInfo.BackupEncodingsPlayerTypeIndex >= 0 ? OPT_BACKUP_PLAYER_TYPES[streamInfo.BackupEncodingsPlayerTypeIndex] : null
         });
     }
-    async function fetchWithTimeout(realFetch, url, timeoutMs, label) {
-        if (!url) throw new Error(label + ': no URL to fetch');
+    async function fetchPlaylist(realFetch, url, label) {
+        if (!url) return null;
         const controller = new AbortController();
-        let timedOut = false;
-        const timer = setTimeout(() => {
-            timedOut = true;
-            try { controller.abort(); } catch {}
-        }, timeoutMs);
+        const timeoutMs = 8000;
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            return await realFetch(url, { signal: controller.signal });
+            const response = await realFetch(url, { signal: controller.signal });
+            if (response.status !== 200) {
+                console.log('[AD DEBUG] ' + label + ' HTTP ' + response.status);
+                return null;
+            }
+            const playlist = await response.text();
+            return playlist.trimStart().startsWith('#EXTM3U') ? resolvePlaylistUrls(playlist, response.url || url) : null;
         } catch (error) {
-            if (timedOut) console.log('[AD DEBUG] ' + label + ' timed out after ' + timeoutMs + 'ms');
-            throw error;
+            console.log('[AD DEBUG] ' + label + (controller.signal.aborted ? ' timed out after ' + timeoutMs + 'ms' : ' failed: ' + (error?.message ?? error)));
+            return null;
         } finally {
             clearTimeout(timer);
         }
@@ -517,10 +520,8 @@
         }
         if (streamInfo.BackupEncodings && !streamInfo.BackupEncodings.includes(url)) {
             const streamM3u8Url = getStreamUrlForResolution(streamInfo.BackupEncodings, resolutionInfo);
-            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, 8000, 'Backup playlist fetch');
-            if (streamM3u8Response.status === 200) {
-                return await streamM3u8Response.text();
-            }
+            const playlist = await fetchPlaylist(realFetch, streamM3u8Url, 'Cached backup playlist fetch');
+            if (playlist) return playlist;
         }
         if (streamInfo.BackupEncodingsStatus.size >= playerTypes.length) {
             return textStr;
@@ -563,18 +564,13 @@
                         const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                         urlInfo.searchParams.set('sig', spat.signature);
                         urlInfo.searchParams.set('token', spat.value);
-                        const encodingsM3u8Response = await fetchWithTimeout(realFetch, urlInfo.href, 8000, 'Usher backup fetch');
-                        if (encodingsM3u8Response != null && encodingsM3u8Response.status !== 200) {
-                            console.log('[AD DEBUG] Usher HTTP ' + encodingsM3u8Response.status + ' for ' + playerType);
-                        }
-                        if (encodingsM3u8Response != null && encodingsM3u8Response.status === 200) {
+                        let encodingsM3u8 = await fetchPlaylist(realFetch, urlInfo.href, 'Usher backup fetch (' + playerType + ')');
+                        if (encodingsM3u8) {
                             streamInfo.ConsecutiveTokenFetchFailures = 0;
                             streamInfo.LoggedTokenFailureStreak = false;
-                            let encodingsM3u8 = resolvePlaylistUrls(await encodingsM3u8Response.text(), encodingsM3u8Response.url || urlInfo.href);
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, resolutionInfo);
-                            const streamM3u8Response = await realFetch(streamM3u8Url);
-                            if (streamM3u8Response.status === 200) {
-                                const backTextStr = resolvePlaylistUrls(await streamM3u8Response.text(), streamM3u8Response.url || streamM3u8Url);
+                            const backTextStr = await fetchPlaylist(realFetch, streamM3u8Url, 'Backup playlist fetch (' + playerType + ')');
+                            if (backTextStr) {
                                 if ((!hasAdTags(backTextStr) && (SimulatedAdsDepth == 0 || i >= SimulatedAdsDepth - 1)) || i >= playerTypes.length - 1) {
                                     result = backTextStr;
                                     backupPlayerTypeInfo = ' (' + playerType + ')';
@@ -911,11 +907,11 @@
             streamInfo.LastCleanNativePlaylistAt = Date.now();
         }
         if (streamInfo.BackupEncodings) {
-            const streamM3u8Url = streamInfo.Encodings.match(/^https:.*\.m3u8$/m)?.[0];
-            const streamM3u8Response = await realFetch(streamM3u8Url);
-            if (streamM3u8Response.status == 200) {
-                const streamM3u8 = resolvePlaylistUrls(await streamM3u8Response.text(), streamM3u8Response.url || streamM3u8Url);
-                if (streamM3u8 != null) {
+            const backupEncodings = streamInfo.BackupEncodings;
+            const streamM3u8Url = streamInfo.Encodings && getStreamUrlForResolution(streamInfo.Encodings, currentResolution);
+            if (streamM3u8Url) {
+                const streamM3u8 = await fetchPlaylist(realFetch, streamM3u8Url, 'Return-to-native playlist probe');
+                if (streamM3u8 && streamInfo.BackupEncodings === backupEncodings) {
                     if (!hasAdTags(streamM3u8) && SimulatedAdsDepth == 0) {
                         // Mark first candidate-end timestamp on the first clean main-stream poll seen this
                         // break, so the slow-path max-wait gate below can fire even if subsequent polls
@@ -1116,7 +1112,8 @@
                     // - First m3u8 request is the m3u8 with the video encodings (360p,480p,720p,etc).
                     // - Second m3u8 request is the m3u8 for the given encoding obtained in the first request. At this point we will know if there's ads.
                     let streamInfo = StreamInfos[channelName];
-                    if (streamInfo != null && streamInfo.Encodings != null && (await fetchWithTimeout(realFetch, streamInfo.Encodings.match(/^https:.*\.m3u8$/m)?.[0], 8000, 'Cached master probe')).status !== 200) {
+                    const cachedVariantUrl = streamInfo?.Urls.values().next().value?.Url.trimEnd();
+                    if (streamInfo?.Encodings && !(await fetchPlaylist(realFetch, cachedVariantUrl, 'Cached master probe'))) {
                         // The cached encodings are dead (the stream probably restarted)
                         streamInfo = null;
                     }
@@ -1130,14 +1127,9 @@
                             setStreamInfoUrls(streamInfo, encodingsM3u8);
                             serverTime = getServerTimeFromM3u8(encodingsM3u8);
                             const resolutionInfo = streamInfo.Urls.values().next().value;
-                            const streamM3u8Response = await fetchWithTimeout(realFetch, resolutionInfo.Url, 8000, 'Cached variant probe');
-                            if (streamM3u8Response.status == 200) {
-                                const streamM3u8 = resolvePlaylistUrls(await streamM3u8Response.text(), streamM3u8Response.url || resolutionInfo.Url);
-                                if (hasAdTags(streamM3u8) || SimulatedAdsDepth > 0) {
-                                    await onFoundAd(streamInfo, streamM3u8, false, realFetch, resolutionInfo.Url, resolutionInfo);
-                                }
-                            } else {
-                                return streamM3u8Response;
+                            const streamM3u8 = await fetchPlaylist(realFetch, resolutionInfo?.Url, 'Initial variant probe');
+                            if (streamM3u8 && (hasAdTags(streamM3u8) || SimulatedAdsDepth > 0)) {
+                                await onFoundAd(streamInfo, streamM3u8, false, realFetch, resolutionInfo.Url, resolutionInfo);
                             }
                         } else {
                             return encodingsM3u8Response;
@@ -1202,7 +1194,7 @@
                 }
             }
         }
-        return closestResolutionUrl.trimEnd();
+        return (matchedResolutionUrl || closestResolutionUrl)?.trimEnd() ?? null;
     }
     function getAccessToken(channelName, playerType) {
         const realPlayerType = playerType.replace('-ALT', '');
@@ -1331,8 +1323,24 @@
     function hookFetch() {
         console.log('[AD DEBUG] Window fetch hook installed');
         let hasLoggedHeaders = false;
-        const realFetch = window.fetch;
+        let realFetch = window.fetch;
         window.realFetch = realFetch;
+        const rewritePlaybackBody = (body, playerType) => {
+            if (!body.includes('PlaybackAccessToken')) return;
+            let parsed;
+            try { parsed = JSON.parse(body); } catch { return; }
+            let replacedPlayerType = '';
+            for (const operation of Array.isArray(parsed) ? parsed : [parsed]) {
+                if (typeof operation?.operationName !== 'string' || !operation.operationName.includes('PlaybackAccessToken')) continue;
+                const previousType = operation.variables?.playerType;
+                if (!previousType || previousType === playerType) continue;
+                replacedPlayerType = previousType;
+                operation.variables.playerType = playerType;
+            }
+            if (!replacedPlayerType) return;
+            console.log(`[AD DEBUG] Replaced '${replacedPlayerType}' player type with '${playerType}' player type`);
+            return JSON.stringify(parsed);
+        };
         window.fetch = maskAsNative(function(url, init) {
             const requestUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url instanceof Request ? url.url : '';
             if (requestUrl) {
@@ -1358,29 +1366,21 @@
                         hasLoggedHeaders = true;
                         console.log('[AD DEBUG] GQL headers captured — DeviceId: ' + (gql_device_id ? 'yes' : 'no') + ', Auth: ' + (AuthorizationHeader ? 'yes' : 'no') + ', Integrity: ' + (ClientIntegrityHeader ? 'yes' : 'no'));
                     }
-                    if (OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE && typeof init?.body === 'string' && init.body.includes('PlaybackAccessToken')) {
-                        let replacedPlayerType = '';
-                        let newBody = null;
-                        try { newBody = JSON.parse(init.body); } catch {
-                            // Forward an unparseable request body unchanged.
-                        }
-                        if (Array.isArray(newBody)) {
-                            for (let i = 0; i < newBody.length; i++) {
-                                if (newBody[i]?.operationName?.includes('PlaybackAccessToken') && newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE) {
-                                    replacedPlayerType = newBody[i].variables.playerType;
-                                    newBody[i].variables.playerType = OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE;
-                                }
-                            }
-                        } else {
-                            if (newBody?.operationName?.includes('PlaybackAccessToken') && newBody?.variables?.playerType && newBody?.variables?.playerType !== OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE) {
-                                replacedPlayerType = newBody.variables.playerType;
-                                newBody.variables.playerType = OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE;
-                            }
-                        }
-                        if (replacedPlayerType) {
-                            console.log(`[AD DEBUG] Replaced '${replacedPlayerType}' player type with '${OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE}' player type`);
-                            init.body = JSON.stringify(newBody);
-                        }
+                    const fetchWithBody = body => realFetch.call(this, url, Object.create(init ?? null, {
+                        body: { value: body, enumerable: true, writable: true }
+                    }));
+                    if (OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE && typeof init?.body === 'string') {
+                        const body = rewritePlaybackBody(init.body, OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE);
+                        if (body !== undefined) return fetchWithBody(body);
+                    } else if (OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE && url instanceof Request && init?.body == null
+                        && !url.bodyUsed && !['GET', 'HEAD'].includes(url.method)) {
+                        const forward = () => realFetch.apply(this, arguments);
+                        let copy;
+                        try { copy = url.clone(); } catch { return forward(); }
+                        return copy.text().then(originalBody => {
+                            const body = rewritePlaybackBody(originalBody, OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE);
+                            return body === undefined ? forward() : fetchWithBody(body);
+                        }, forward);
                     }
                 }
                 if (isCsaiAdServerUrl(requestUrl)) {
@@ -1393,6 +1393,11 @@
             }
             return realFetch.apply(this, arguments);
         }, 'fetch');
+        // Keep the ad blocker's request changes ahead of the optional Brave retry transport.
+        window.fetch[Symbol.for('TwitchAdSolutions.wrapFetchTransport')] = wrap => {
+            realFetch = wrap(realFetch);
+            window.realFetch = realFetch;
+        };
     }
     function updateAdblockBanner(data) {
         if (typeof window !== 'undefined' && window.__tasDiagnostics) {
@@ -2044,7 +2049,7 @@
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('video-swap-new', '1.101');
+        initializeTASControls('video-swap-new', '1.103');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

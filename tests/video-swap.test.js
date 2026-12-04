@@ -5,6 +5,86 @@ const { readScript, createScriptContext } = require('./scripts');
 const files = ['video-swap-new/video-swap-new.user.js', 'video-swap-new/video-swap-new-ublock-origin.js'];
 
 for (const file of files) {
+    test('synthetic resilience: returns to native variants with query strings or no extension in ' + file, async () => {
+        const live = '#EXTM3U\n#EXTINF:2,live\nhttps://cdn.invalid/segment.ts\n';
+        const variant = url => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n' + url;
+        const master = 'https://usher.ttvnw.net/api/v2/channel/hls/fixture.m3u8';
+        const backup = 'https://cdn.invalid/backup.m3u8';
+        for (const path of ['native.m3u8?fixture=yes', 'opaque-path']) {
+            const native = 'https://cdn.invalid/' + path;
+            const messages = [];
+            const requests = [];
+            const context = createScriptContext(readScript(file), {
+                URL, Response, console: { log() {} }, postMessage: message => messages.push(message),
+                fetch: async url => {
+                    requests.push(url);
+                    return new Response(url === master ? variant(native) : live);
+                }
+            });
+            context.hookWorkerFetch();
+            assert.equal(await (await context.fetch(master)).text(), variant(native));
+            const stream = context.StreamInfos.fixture;
+            assert.equal(await (await context.fetch(master)).text(), variant(native));
+            assert.equal(context.StreamInfos.fixture, stream, 'cached master was dropped during reload');
+            stream.BackupEncodings = variant(backup);
+            context.setStreamInfoUrls(stream, stream.BackupEncodings);
+            requests.length = 0;
+            for (let poll = 0; poll < 2; poll++) {
+                assert.equal(await (await context.fetch(backup)).text(), live);
+            }
+            assert.deepEqual(requests, [backup, native, backup, native]);
+            assert.equal(stream.BackupEncodings, null);
+            assert.equal(messages.filter(message => message.key === 'UboReloadPlayer').length, 1);
+        }
+    });
+
+    test('synthetic resilience: times out stalled media fetches and bodies in ' + file, async () => {
+        const master = url => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n' + url;
+        const live = '#EXTM3U\n#EXTINF:2,live\nhttps://cdn.invalid/live.ts\n';
+        const ad = live.replace('#EXTINF:2,live', '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n#EXTINF:2,ad');
+        const native = 'https://cdn.invalid/native.m3u8';
+        const backup = 'https://cdn.invalid/backup.m3u8';
+        for (const probeNative of [false, true]) {
+            const timers = new Map();
+            let nextTimer = 0;
+            const context = createScriptContext(readScript(file), {
+                URL, console: { log() {}, error() {} }, postMessage() {},
+                setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
+                clearTimeout: id => timers.delete(id)
+            });
+            context.OPT_BACKUP_PLAYER_TYPES = ['site'];
+            context.getAccessToken = async () => Response.json({
+                streamPlaybackAccessToken: { signature: 'fixture', value: 'fixture' }
+            });
+            const stream = context.createStreamInfo('fixture', '');
+            stream.Encodings = master(native);
+            context.setStreamInfoUrls(stream, stream.Encodings);
+            if (probeNative) {
+                stream.BackupEncodings = master(backup);
+                context.setStreamInfoUrls(stream, stream.BackupEncodings);
+            }
+            let signal;
+            const started = Promise.withResolvers();
+            const input = probeNative ? live : ad;
+            const result = context.processM3U8(probeNative ? backup : native, input, async (url, options) => {
+                if (new URL(url).hostname === 'usher.ttvnw.net') return new Response(master(backup));
+                signal = options?.signal;
+                const stall = () => new Promise((resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+                    started.resolve();
+                });
+                return probeNative ? { status: 200, text: stall } : stall();
+            });
+            await started.promise;
+            assert.ok(signal, 'media fetch has no timeout signal');
+            assert.equal(timers.size, 1, 'deadline must remain active through the media body');
+            timers.values().next().value();
+            assert.equal(await result, input);
+            assert.equal(signal.aborted, true);
+            assert.equal(timers.size, 0);
+        }
+    });
+
     test('synthetic resilience: reload preserves user changes and ignores unrelated media in ' + file, () => {
         const active = { muted: false };
         const unrelated = { muted: true };

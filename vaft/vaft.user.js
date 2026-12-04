@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.60
+// @version      68.5.61
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 145;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 146;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'userscript';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1864,6 +1864,7 @@
             // AV1 straight into the strip path. Ported from testing v674.
             const currentCodecFamily = videoCodecFamily(currentResolution.Codecs);
             const isEnhanced = currentCodecFamily === 'hevc' || currentCodecFamily === 'av1';
+            const hasEnhancedSwap = isEnhanced && streamInfo.ModifiedM3U8;
             // Post-ad reload-loop guard: at end of break, IsUsingModifiedM3U8 is reset to false.
             // If post-ad continuation markers arrive within ~8s, the next ad-detect fires the
             // HEVC reload AGAIN because the !IsUsingModifiedM3U8 condition is satisfied — causing
@@ -2140,7 +2141,8 @@
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo);
                             const backupLines = encodingsM3u8.split(/\r?\n/);
-                            const backupQuality = parseAttributes(backupLines[backupLines.indexOf(streamM3u8Url) - 1]).RESOLUTION || 'unknown';
+                            const backupAttributes = parseAttributes(backupLines[backupLines.indexOf(streamM3u8Url) - 1]);
+                            const backupQuality = backupAttributes.RESOLUTION || 'unknown';
                             const streamM3u8Response = await fetchPlaylist(streamM3u8Url, realFetch, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()), true);
                             if (streamM3u8Response) {
                                 const m3u8Text = streamM3u8Response;
@@ -2151,8 +2153,10 @@
                                         streamInfo.LoggedBackupAdsByType.add(playerType);
                                         console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
                                     }
-                                    // Validate live media before the first swap as well as on a retry.
-                                    if (nativeMidrollPlaylist && !isCleanMidrollBackup(m3u8Text)) {
+                                    // While the player is polling an enhanced variant, only splice
+                                    // verified live media in the same codec family.
+                                    if (nativeMidrollPlaylist && (!isCleanMidrollBackup(m3u8Text)
+                                        || (hasEnhancedSwap && videoCodecFamily(backupAttributes.CODECS) !== currentCodecFamily))) {
                                         streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
                                         if (isFreshM3u8) break;
                                         continue;
@@ -2246,11 +2250,10 @@
                 }
                 streamInfo.NativeMidrollFallback = false;
                 streamInfo.NativeMidrollRetryAt = 0;
-                console.log('[AD DEBUG] Native midroll fallback recovered — switching to verified live backup');
             }
             const useBackup = backupM3u8 && streamInfo.IsShowingAd;
             if (useBackup) textStr = backupM3u8;
-            const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
+            const stripEnhanced = hasEnhancedSwap && !(nativeMidrollPlaylist && useBackup);
             if (IsAdStrippingEnabled || stripEnhanced) {
                 textStr = stripAdSegments(textStr, stripEnhanced, streamInfo, nativeMidrollPlaylist);
                 if (streamInfo.NativeMidrollFallback) return textStr;
@@ -2258,6 +2261,9 @@
                 console.log('[AD DEBUG] Ad stripping disabled and no backup — ads WILL show');
             }
             if (useBackup) {
+                if (retryingNativeMidroll) {
+                    console.log('[AD DEBUG] Native midroll fallback recovered — switching to verified live backup');
+                }
                 postStreamMessage(streamInfo, { key: 'TASDiagnostic', event: 'backup-selected', playerType: backupPlayerType, quality: selectedBackupQuality, durationMs: Date.now() - backupSearchStart });
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
@@ -4145,8 +4151,25 @@
     function hookFetch() {
         console.log('[AD DEBUG] Window fetch hook installed');
         let hasLoggedHeaders = false;
-        const realFetch = window.fetch;
+        let realFetch = window.fetch;
         window.realFetch = realFetch;
+        const rewritePlaybackBody = (body, playerType) => {
+            if (!body.includes('PlaybackAccessToken')) return;
+            let parsed;
+            try { parsed = JSON.parse(body); } catch { return; }
+            let replacedPlayerType = '';
+            // Keep Twitch's picture-by-picture player on its own token.
+            for (const operation of Array.isArray(parsed) ? parsed : [parsed]) {
+                if (typeof operation?.operationName !== 'string' || !operation.operationName.includes('PlaybackAccessToken')) continue;
+                const previousType = operation.variables?.playerType;
+                if (!previousType || previousType === playerType || previousType === 'picture-by-picture') continue;
+                replacedPlayerType = previousType;
+                operation.variables.playerType = playerType;
+            }
+            if (!replacedPlayerType) return;
+            console.log(`[AD DEBUG] Replaced '${replacedPlayerType}' player type with '${playerType}' player type`);
+            return JSON.stringify(parsed);
+        };
         window.fetch = maskAsNative(function(url, init) {
             const requestUrl = typeof url === 'string' ? url : url instanceof URL ? url.href : url instanceof Request ? url.url : '';
             if (requestUrl) {
@@ -4178,37 +4201,21 @@
                         hasLoggedHeaders = true;
                         console.log('[AD DEBUG] GQL headers captured — DeviceId: ' + (GQLDeviceID ? 'yes' : 'no') + ', Auth: ' + (AuthorizationHeader ? 'yes' : 'no') + ', Integrity: ' + (ClientIntegrityHeader ? 'yes' : 'no'));
                     }
-                    if (ForceAccessTokenPlayerType && typeof init?.body === 'string' && init.body.includes('PlaybackAccessToken')) {
-                        let replacedPlayerType = '';
-                        let newBody = null;
-                        try { newBody = JSON.parse(init.body); } catch {
-                            // Forward an unparseable request body unchanged.
-                        }
-                        // Twitch opens a small picture-by-picture player during ad breaks so the stream
-                        // keeps playing beside the ad. Its own token type carries no ads; forcing it to
-                        // ForceAccessTokenPlayerType handed that box a full, ad-laden stream (the main
-                        // stream's ad markers, a second 1080p load) and stopped the worker's
-                        // '!url.includes("picture-by-picture")' master skip from recognising it.
-                        // Leave it on its own token. Mirrors GosuDRM/TTV-AB 26.0.3.
-                        const shouldForcePlayerType = op => op?.operationName?.includes('PlaybackAccessToken') && op?.variables?.playerType
-                            && op.variables.playerType !== ForceAccessTokenPlayerType && op.variables.playerType !== 'picture-by-picture';
-                        if (Array.isArray(newBody)) {
-                            for (let i = 0; i < newBody.length; i++) {
-                                if (shouldForcePlayerType(newBody[i])) {
-                                    replacedPlayerType = newBody[i].variables.playerType;
-                                    newBody[i].variables.playerType = ForceAccessTokenPlayerType;
-                                }
-                            }
-                        } else {
-                            if (shouldForcePlayerType(newBody)) {
-                                replacedPlayerType = newBody.variables.playerType;
-                                newBody.variables.playerType = ForceAccessTokenPlayerType;
-                            }
-                        }
-                        if (replacedPlayerType) {
-                            console.log(`[AD DEBUG] Replaced '${replacedPlayerType}' player type with '${ForceAccessTokenPlayerType}' player type`);
-                            init.body = JSON.stringify(newBody);
-                        }
+                    const fetchWithBody = body => realFetch.call(this, url, Object.create(init ?? null, {
+                        body: { value: body, enumerable: true, writable: true }
+                    }));
+                    if (ForceAccessTokenPlayerType && typeof init?.body === 'string') {
+                        const body = rewritePlaybackBody(init.body, ForceAccessTokenPlayerType);
+                        if (body !== undefined) return fetchWithBody(body);
+                    } else if (ForceAccessTokenPlayerType && url instanceof Request && init?.body == null
+                        && !url.bodyUsed && !['GET', 'HEAD'].includes(url.method)) {
+                        const forward = () => realFetch.apply(this, arguments);
+                        let copy;
+                        try { copy = url.clone(); } catch { return forward(); }
+                        return copy.text().then(originalBody => {
+                            const body = rewritePlaybackBody(originalBody, ForceAccessTokenPlayerType);
+                            return body === undefined ? forward() : fetchWithBody(body);
+                        }, forward);
                     }
                 }
                 if (isCsaiAdServerUrl(requestUrl)) {
@@ -4223,6 +4230,11 @@
             }
             return realFetch.apply(this, arguments);
         }, 'fetch');
+        // Keep the ad blocker's request changes ahead of the optional Brave retry transport.
+        window.fetch[Symbol.for('TwitchAdSolutions.wrapFetchTransport')] = wrap => {
+            realFetch = wrap(realFetch);
+            window.realFetch = realFetch;
+        };
     }
     // Set up visibility overrides and localStorage hooks to preserve player state across reloads
     function getTASPlaybackSnapshot() {
@@ -4712,7 +4724,7 @@
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.60');
+        initializeTASControls('vaft', '68.5.61');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

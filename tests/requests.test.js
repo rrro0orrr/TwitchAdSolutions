@@ -107,6 +107,33 @@ for (const file of mainFiles.filter(file => file.startsWith('vaft'))) {
 }
 
 for (const file of mainFiles) {
+    test('synthetic resilience: rewrites Request playback tokens while preserving fetch options in ' + file, async () => {
+        let received;
+        const window = { fetch: async (input, init) => {
+            received = new Request(input, init);
+            return new Response('{}');
+        } };
+        const context = harness(file, { window });
+        context.postTwitchWorkerMessage = () => {};
+        context.hookFetch();
+        const controller = new AbortController();
+        const request = new Request('https://gql.twitch.tv/gql', {
+            method: 'POST', credentials: 'include', signal: controller.signal,
+            body: JSON.stringify([
+                { operationName: 'PlaybackAccessToken', variables: { playerType: 'site' } },
+                { operationName: 'Unrelated', variables: { playerType: 'keep' } }
+            ])
+        });
+        const init = Object.create({ headers: { 'X-Fixture': 'override' }, cache: 'no-store' });
+        await window.fetch(request, init);
+        assert.deepEqual((await received.json()).map(operation => operation.variables.playerType), ['popout', 'keep']);
+        assert.equal(received.headers.get('X-Fixture'), 'override');
+        assert.equal(received.credentials, 'include');
+        assert.equal(received.cache, 'no-store');
+        controller.abort();
+        assert.equal(received.signal.aborted, true);
+    });
+
     test('synthetic resilience: picture-in-picture batch preserves other operations in ' + file, async () => {
         const calls = [];
         const window = { fetch: async (...args) => { calls.push(args); return new Response('{}'); } };

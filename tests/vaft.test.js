@@ -1742,6 +1742,44 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
             ['autoplay', 'site', 'embed']);
     });
 
+    test('synthetic resilience: ' + file + ' retains a verified same-codec backup during enhanced midroll recovery', async () => {
+        let now = 100000;
+        const { context, messages } = harness(file, {
+            Date: class extends Date { static now() { return now; } }
+        });
+        const { url, stream } = registerStream(context, { ModifiedM3U8: '#EXTM3U' });
+        const hevc = 'hvc1.1.6.L93.B0';
+        stream.Urls[url].Codecs = hevc;
+        context.BackupPlayerTypes = ['site', 'embed'];
+        context.PreferLowQualityBackup = false;
+        const ad = clean.replace('#EXTINF:2.000,live', '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n#EXTINF:2.000,ad');
+        const liveBackup = clean.replace('/live.ts', '/backup-live.ts');
+        let backupsAreLive = false;
+        context.getAccessToken = async (channel, type) => Response.json({
+            data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } }
+        });
+        const realFetch = async url => {
+            const request = new URL(url);
+            if (request.hostname === 'usher.ttvnw.net') {
+                const type = request.searchParams.get('token');
+                const codec = type === 'site' ? 'avc1.4d4028' : hevc;
+                return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="' + codec
+                    + '"\nhttps://fixture.invalid/' + type + '.m3u8\n');
+            }
+            return new Response(backupsAreLive ? liveBackup : ad);
+        };
+
+        assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+        assert.equal(stream.NativeMidrollFallback, true);
+        now += 12001;
+        backupsAreLive = true;
+        assert.equal(await context.processM3U8(url, ad, realFetch), liveBackup);
+        assert.equal(stream.NativeMidrollFallback, false);
+        assert.equal(stream.ActiveBackupPlayerType, 'embed');
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/backup-live.ts'), false);
+        assert.equal(messages.find(message => message.event === 'backup-selected')?.playerType, 'embed');
+    });
+
     test('synthetic resilience: ' + file + ' releases a held ad prefix without changing retained segment sequence', async () => {
         const { context } = harness(file);
         const { url, stream } = registerStream(context);
