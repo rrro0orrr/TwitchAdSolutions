@@ -892,6 +892,35 @@ for (const userscriptFirst of [false, true]) {
     });
 }
 
+for (const file of ['vaft/vaft.user.js', 'video-swap-new/video-swap-new.user.js']) {
+    for (const braveLast of [false, true]) {
+        test('synthetic resilience: ' + file + ' rewrites playback tokens with Brave Fix loaded last=' + braveLast, async ({ page, context }) => {
+            const brave = 'vaft/twitch-brave-fix.user.js';
+            await boot(page, context, braveLast ? file : brave);
+            await page.addScriptTag({ content: readScript(braveLast ? brave : file) });
+            const playerTypes = [];
+            let rejectIntegrity = false;
+            await context.route('https://gql.twitch.tv/gql', route => {
+                playerTypes.push(route.request().postDataJSON().variables.playerType);
+                return route.fulfill({
+                    headers: { 'access-control-allow-origin': 'https://www.twitch.tv' },
+                    contentType: 'application/json',
+                    body: rejectIntegrity ? '{"errors":[{"message":"failed integrity check"}]}' : '{"data":{}}'
+                });
+            });
+            const playbackRequest = () => page.evaluate(async () => {
+                const body = JSON.stringify({ operationName: 'PlaybackAccessToken', variables: { playerType: 'site' } });
+                await (await fetch('https://gql.twitch.tv/gql', { method: 'POST', body })).json();
+            });
+            await playbackRequest();
+            rejectIntegrity = true;
+            await playbackRequest();
+            expect(playerTypes).toEqual(['popout', 'popout']);
+            expect(await page.evaluate(() => window.__gmCalls.map(call => JSON.parse(call.data).variables.playerType))).toEqual(['popout']);
+        });
+    }
+}
+
 test('synthetic resilience: Brave userscript aborts a pending manager request', async ({ page, context }) => {
     await boot(page, context, 'vaft/twitch-brave-fix.user.js');
     await page.evaluate(() => {

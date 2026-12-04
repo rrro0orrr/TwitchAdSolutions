@@ -1,5 +1,12 @@
 ## Unreleased
 
+- Bound Video Swap's playlist downloads through the response body and restore the original stream when variant URLs have query strings or no extension.
+- Keep VAFT's verified same-codec backup during enhanced-codec midroll recovery.
+- Apply the configured playback player type to Request objects and preserve it on Brave Fix retries in either load order.
+- Versions: VAFT 68.5.61 (146), Video Swap 1.103 (71), Brave Fix userscript 1.3.7 (11).
+
+## v68.5.60
+
 - Rotate VAFT's bounded midroll retries so each backup type gets a turn at the front of the queue. Log the types each search reached.
 - Distinguish client-side ad requests outside the blocking rules from requests allowed by a disabled setting.
 - Versions: VAFT 68.5.60 (internal 145).
