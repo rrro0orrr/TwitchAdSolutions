@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Rotate VAFT's bounded midroll retries so each backup type gets a turn at the front of the queue. Log the types each search reached.
+- Distinguish client-side ad requests outside the blocking rules from requests allowed by a disabled setting.
+- Versions: VAFT 68.5.60 (internal 145).
+
+## v68.5.59
+
 - Version VAFT's native midroll fallback as 68.5.59 and report that version in the settings and diagnostic export.
 
 ## v68.5.58 (2026-12-03)

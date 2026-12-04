@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft - Violentmonkey test)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.59
+// @version      68.5.60
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/rrro0orrr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 144;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 145;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'Violentmonkey';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -214,6 +214,7 @@
             ConsecutiveZeroStripBreaks: 0,
             NativeMidrollFallback: false,
             NativeMidrollRetryAt: 0,
+            NativeMidrollRetryIndex: 0,
             NativeMidrollUsedThisBreak: false,
             EarlyReleaseHeldUrlsByPlaylist: new Map(),
             CsaiOnlyThisBreak: false,
@@ -289,9 +290,10 @@
         // spanning several channels reads as a ratio without the whole session in hand.
         if (n !== 1 && n % 10 !== 0) { return; }
         const chan = playerBufferState.channelName ? ' on ' + playerBufferState.channelName : '';
+        const passReason = BlockClientSideAds ? 'outside CSAI blocking rules' : 'blockClientSideAds is off';
         console.log('[AD DEBUG] CSAI ad request (' + transport + ') — type: ' + csaiType + chan
             + (inBreak ? ' during a detected break' : ' with NO break detected')
-            + (blocked ? ' — BLOCKED' : ' — let through (blockClientSideAds is off)')
+            + (blocked ? ' — BLOCKED' : ' — let through (' + passReason + ')')
             + ' | this type so far: ' + c.noBreak + ' outside breaks, ' + c.inBreak + ' during breaks'
             + (n === 1 ? ' (client-side insertion, not visible in the m3u8; home-page ads also report bp=midroll)' : ''));
     }
@@ -1311,6 +1313,7 @@
             streamInfo.NativeMidrollFallback = true;
             streamInfo.NativeMidrollUsedThisBreak = true;
             streamInfo.NativeMidrollRetryAt = Date.now() + 12000;
+            streamInfo.NativeMidrollRetryIndex = PreferLowQualityBackup ? -1 : 0;
             streamInfo.ActiveBackupPlayerType = null;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.ConsecutiveAllStrippedPolls = 0;
@@ -1965,11 +1968,7 @@
             // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
             const isDoingMinimalRequests = !retryingNativeMidroll && streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime;
             const probedBackupTypes = new Set();// Types this search actually reached (FastAutoplayFirstTry arming)
-            // Try pinned backup player type first if available
-            // When PreferLowQualityBackup is enabled, append 'autoplay' (360p) as a last-resort
-            // fallback — mirrors pixeltris's original behavior. Source backups are tried first;
-            // autoplay only kicks in when they're all ad-laden. Keeps Source quality when
-            // available while guaranteeing a clean backup for heavy SSAI breaks.
+            // Add autoplay (360p) as the last option before applying backup preferences.
             const playerTypesToTry = PreferLowQualityBackup ? [...BackupPlayerTypes, 'autoplay'] : [...BackupPlayerTypes];
             // Platform-specific experimental candidates are limited to preroll recovery.
             if (streamInfo.IsMidroll && PrerollOnlyBackupPlayerTypes) {
@@ -1977,7 +1976,11 @@
                     if (PrerollOnlyBackupPlayerTypes.includes(playerTypesToTry[i])) playerTypesToTry.splice(i, 1);
                 }
             }
-            if (streamInfo.PinnedBackupPlayerType) {
+            if (retryingNativeMidroll && playerTypesToTry.length > 0) {
+                // Start with autoplay if enabled, then rotate the first probe so timeouts cannot starve later types.
+                const first = (streamInfo.NativeMidrollRetryIndex++ + playerTypesToTry.length) % playerTypesToTry.length;
+                playerTypesToTry.push(...playerTypesToTry.splice(0, first));
+            } else if (streamInfo.PinnedBackupPlayerType) {
                 const pinnedIndex = playerTypesToTry.indexOf(streamInfo.PinnedBackupPlayerType);
                 if (pinnedIndex > 0) {
                     playerTypesToTry.splice(pinnedIndex, 1);
@@ -1999,7 +2002,7 @@
             // 360p for the entire session — Source-tier is never re-tested so we'd miss
             // a Source-clean break. Costs ~1.5-2s of probe-loop once every N breaks; N=5
             // means ~25-50min between re-probes at typical break density.
-            if (FastAutoplayFirstTry && streamInfo.LastBreakUsedEscapeHatch && PreferLowQualityBackup) {
+            if (!retryingNativeMidroll && FastAutoplayFirstTry && streamInfo.LastBreakUsedEscapeHatch && PreferLowQualityBackup) {
                 const FastAutoplayReprobeInterval = 5;
                 const consecutive = streamInfo.FastAutoplayConsecutive || 0;
                 if (consecutive >= FastAutoplayReprobeInterval) {
@@ -2030,7 +2033,7 @@
             // get tried first instead of re-checking types we already know are contaminated.
             // LoggedBackupAdsByType is populated below at the "also has ads" log site and
             // cleared at end-of-break, so this is per-break adaptive.
-            if (streamInfo.LoggedBackupAdsByType && streamInfo.LoggedBackupAdsByType.size > 0) {
+            if (!retryingNativeMidroll && streamInfo.LoggedBackupAdsByType && streamInfo.LoggedBackupAdsByType.size > 0) {
                 const clean = [];
                 const contam = [];
                 for (const t of playerTypesToTry) {
@@ -2234,6 +2237,9 @@
             if (Date.now() >= streamInfo.BackupRetryAt) {
                 streamInfo.BackupRetryAt = backupM3u8 ? 0 : Date.now() + BackupRetryDelay;
             }
+            if (!backupM3u8) {
+                console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Probed: ' + ([...probedBackupTypes].join(', ') || 'none'));
+            }
             if (retryingNativeMidroll) {
                 if (!backupM3u8 || !isCleanMidrollBackup(backupM3u8) || !streamInfo.IsShowingAd) {
                     return serveNativeMidroll(streamInfo, textStr);
@@ -2303,10 +2309,8 @@
                         streamInfo.FastAutoplayConsecutive = 0;
                     }
                 }
-            } else if (backupM3u8 && !streamInfo.IsShowingAd) {
+            } else if (backupM3u8) {
                 console.log('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
-            } else {
-                console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', '));
             }
             // Log reload outcome on the poll after early reload triggered
             if (streamInfo.EarlyReloadAwaitingResult) {
@@ -4708,7 +4712,7 @@
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.59');
+        initializeTASControls('vaft', '68.5.60');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }
