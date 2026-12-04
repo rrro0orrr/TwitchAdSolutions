@@ -1508,16 +1508,44 @@ for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaf
 
 for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaft/vaft-ublock-origin.js']) {
     test('synthetic resilience: ' + file + ' tracks segment observations through early returns', async () => {
-        const { context } = harness(file);
+        const timers = new Set();
+        const { context } = harness(file, {
+            Date: class extends Date { static now() { return 100000; } },
+            setTimeout(callback) { timers.add(callback); return callback; },
+            clearTimeout(callback) { timers.delete(callback); }
+        });
         context.IsAdStrippingEnabled = false;
-        const { url, stream } = registerStream(context, { IsShowingAd: true, CsaiOnlyThisBreak: true });
+        context.BackupSwapFirst = false;
+        context.PreferLowQualityBackup = false;
+        context.BackupPlayerTypes = ['site'];
+        const { url, stream } = registerStream(context);
+        const requests = [];
+        context.getAccessToken = async (channel, type) => {
+            requests.push(type);
+            return Response.json({ data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } } });
+        };
+        const realFetch = async requestUrl => {
+            const hostname = new URL(requestUrl).hostname;
+            requests.push(hostname);
+            return hostname === 'usher.ttvnw.net'
+                ? new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.4d4028",FRAME-RATE=60\nhttps://fixture.invalid/backup.m3u8\n')
+                : new Response(clean);
+        };
         const marker = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n';
-        await context.processM3U8(url, marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n', null);
+        const livePoll = marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n';
+        assert.equal(await context.processM3U8(url, livePoll, realFetch), livePoll);
+        assert.equal(stream.CsaiOnlyThisBreak, true);
         assert.equal(stream.AdSegmentsSeenThisBreak, false);
-        await context.processM3U8(url, marker + '#EXTINF:2,ad\nhttps://fixture.invalid/ad.ts\n', null);
+        assert.deepEqual(requests, []);
+
+        assert.equal(await context.processM3U8(url, marker + '#EXTINF:2,ad\nhttps://fixture.invalid/ad.ts\n', realFetch), clean);
+        assert.equal(stream.CsaiOnlyThisBreak, false);
+        assert.equal(stream.LastCommittedBackupPlayerType, 'site');
         assert.equal(stream.AdSegmentsSeenThisBreak, true);
-        await context.processM3U8(url, marker + '#EXTINF:2,live\nhttps://fixture.invalid/live.ts\n', null);
+        assert.deepEqual(requests, ['site', 'usher.ttvnw.net', 'fixture.invalid']);
+        await context.processM3U8(url, livePoll, realFetch);
         assert.equal(stream.AdSegmentsSeenThisBreak, true);
+        assert.equal(timers.size, 0);
     });
 }
 
@@ -1653,8 +1681,12 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         const realFetch = async requestUrl => new URL(requestUrl).hostname === 'usher.ttvnw.net'
             ? new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.4d4028",FRAME-RATE=60\nhttps://fixture.invalid/backup.m3u8\n')
             : new Response(response);
-        Object.assign(stream, { IsShowingAd: true, IsMidroll: true, AdBreakStartedAt: now });
-        context.serveNativeMidroll(stream, midroll);
+        assert.equal(await context.processM3U8(url, midroll, realFetch), midroll);
+        assert.ok(probes > 0, 'initial backup search should run');
+        assert.equal(stream.NativeMidrollFallback, true);
+        assert.equal(stream.LastCommittedBackupPlayerType, null, 'initial search must reject markerless ad media');
+        assert.equal(messages.some(message => message.event === 'backup-selected'), false);
+        probes = 0;
         assert.equal(await context.processM3U8(url, midroll, realFetch), midroll);
         assert.equal(probes, 0, 'cooldown must avoid repeated probes');
         now += 12001;
@@ -1694,10 +1726,14 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         assert.equal(output, released.text);
         assert.ok(context.AdSegmentCache.has('https://fixture.invalid/held-ad.ts'));
         const markerless = header + prefix + tail;
+        const otherUrl = 'https://fixture.invalid/other-rendition.m3u8';
+        stream.Urls[otherUrl] = { ...stream.Urls[url], Resolution: '1280x720' };
+        context.StreamInfosByUrl[otherUrl] = stream;
+        assert.equal(await context.processM3U8(otherUrl, clean, failFetch), clean);
         const next = await context.processM3U8(url, markerless, failFetch);
         assert.match(next, /#EXT-X-MEDIA-SEQUENCE:101\n/);
         assert.ok(!next.includes('held-ad.ts'));
         const unknown = markerless.replace('held-ad.ts', 'new-ad.ts');
-        assert.equal(context.releaseHeldAdPlaylist(unknown, stream.EarlyReleaseHeldUrls), null);
+        assert.equal(context.releaseHeldAdPlaylist(unknown, stream.EarlyReleaseHeldUrlsByPlaylist.get(url)), null);
     });
 }

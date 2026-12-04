@@ -195,7 +195,7 @@ twitch-videoad.js text/javascript
             NativeMidrollFallback: false,
             NativeMidrollRetryAt: 0,
             NativeMidrollUsedThisBreak: false,
-            EarlyReleaseHeldUrls: new Set(),
+            EarlyReleaseHeldUrlsByPlaylist: new Map(),
             CsaiOnlyThisBreak: false,
             IsStrippingAdSegments: false,
             NumStrippedAdSegments: 0,
@@ -1660,17 +1660,19 @@ twitch-videoad.js text/javascript
         // prefix out of later markerless polls so MEDIA-SEQUENCE cannot go backward.
         if (LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
             const confirmed = rawAdTags && getLiveMarkerAdOver(textStr, 2).over;
-            const carry = !rawAdTags && streamInfo.EarlyReleaseHeldUrls.size > 0;
-            const released = confirmed || carry ? releaseHeldAdPlaylist(textStr, carry ? streamInfo.EarlyReleaseHeldUrls : null) : null;
+            const heldByPlaylist = streamInfo.EarlyReleaseHeldUrlsByPlaylist;
+            const knownHeldUrls = heldByPlaylist.get(url);
+            const carry = !rawAdTags && knownHeldUrls;
+            const released = confirmed || carry ? releaseHeldAdPlaylist(textStr, carry || null) : null;
             if (released) {
+                heldByPlaylist.set(url, new Set(released.heldUrls));
                 for (const uri of released.heldUrls) {
-                    streamInfo.EarlyReleaseHeldUrls.add(uri);
                     AdSegmentCache.set(uri, Date.now());
                 }
                 textStr = released.text;
                 haveAdTags = false;
-            } else if (!carry || !textStr.split(/\r?\n/).some(line => streamInfo.EarlyReleaseHeldUrls.has(line.trim()))) {
-                streamInfo.EarlyReleaseHeldUrls.clear();
+            } else if (knownHeldUrls && (!carry || !textStr.split(/\r?\n/).some(line => knownHeldUrls.has(line.trim())))) {
+                heldByPlaylist.delete(url);
             }
         }
         if (haveAdTags && !streamInfo.NativeMidrollFallback && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
@@ -2072,15 +2074,23 @@ twitch-videoad.js text/javascript
                             if (streamM3u8Response) {
                                 const m3u8Text = streamM3u8Response;
                                 if (m3u8Text) {
-                                    if (retryingNativeMidroll && !isCleanMidrollBackup(m3u8Text)) {
+                                    const backupHasAds = hasAdTags(m3u8Text);
+                                    if (backupHasAds && !streamInfo.LoggedBackupAdsByType?.has(playerType)) {
+                                        streamInfo.LoggedBackupAdsByType ??= new Set();
+                                        streamInfo.LoggedBackupAdsByType.add(playerType);
+                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
+                                    }
+                                    // Validate live media before the first swap as well as on a retry.
+                                    if (nativeMidrollPlaylist && !isCleanMidrollBackup(m3u8Text)) {
                                         streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
-                                        break;
+                                        if (isFreshM3u8) break;
+                                        continue;
                                     }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
-                                    if ((!hasAdTags(m3u8Text) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
-                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !hasAdTags(m3u8Text)) {
+                                    if ((!backupHasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
+                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !backupHasAds) {
                                             const prevType = streamInfo.LastCommittedBackupPlayerType;
                                             if (prevType && prevType !== playerType) {
                                                 console.log('[AD DEBUG] Cycle switched to different clean type (' + playerType + ', was ' + prevType + ') during freeze — recovered without reload');
@@ -2098,13 +2108,6 @@ twitch-videoad.js text/javascript
                                         selectedBackupQuality = backupQuality;
                                         break;
                                     }
-                                    if (hasAdTags(m3u8Text)) {
-                                        if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
-                                        if (!streamInfo.LoggedBackupAdsByType.has(playerType)) {
-                                            streamInfo.LoggedBackupAdsByType.add(playerType);
-                                            console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
-                                        }
-                                    }
                                     if (isFullyCachedPlayerType || isDoingMinimalRequests) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
@@ -2117,7 +2120,7 @@ twitch-videoad.js text/javascript
                                     // caused the v58 freeze regression (issue #112) because the strip+recovery
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
-                                    if (hasAdTags(m3u8Text) && playerTypeIndex >= playerTypesToTry.length - 1) {
+                                    if (backupHasAds && playerTypeIndex >= playerTypesToTry.length - 1) {
                                         console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as a last-resort candidate');
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
