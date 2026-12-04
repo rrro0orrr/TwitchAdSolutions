@@ -1182,7 +1182,8 @@ twitch-videoad.js text/javascript
     // keep sequence numbers stable, and preserve discontinuity accounting.
     // Complex segment metadata needs its own parser/fixtures; leave it untouched.
     function releaseHeldAdPlaylist(playlist, knownHeldUrls = null) {
-        if (/^#EXT-X-(?:KEY|MAP|BYTERANGE|PART|PRELOAD-HINT|GAP|SKIP|CUE-[^:]*)(?::|$)/m.test(playlist)) return null;
+        if (/^#EXT-X-(?:KEY|MAP|BYTERANGE|GAP|SKIP|CUE-[^:\r\n]*)(?::|$)/m.test(playlist)) return null;
+        if (!knownHeldUrls && /^#EXT-X-(?:PART|PRELOAD-HINT):/m.test(playlist)) return null;
         const lines = playlist.split(/\r?\n/);
         const segments = [];
         for (let i = 0; i < lines.length; i++) {
@@ -1190,7 +1191,7 @@ twitch-videoad.js text/javascript
             const uri = (lines[i + 1] || '').trim();
             if (!uri || uri.startsWith('#')) return null;
             let start = i;
-            while (start > 0 && /^#EXT-X-(?:PROGRAM-DATE-TIME:|DISCONTINUITY$|TWITCH-LIVE-SEQUENCE:)/.test(lines[start - 1])) start--;
+            while (start > 0 && /^#EXT-X-(?:PROGRAM-DATE-TIME:|DISCONTINUITY$|TWITCH-LIVE-SEQUENCE:|DATERANGE:|PART:)/.test(lines[start - 1])) start--;
             segments.push({ start, uri, live: /,\s*live\s*$/.test(lines[i]) && !AdSegmentURLPatterns.some(p => uri.includes(p)) });
         }
         let dropped = segments.length;
@@ -1222,8 +1223,11 @@ twitch-videoad.js text/javascript
             if (line.startsWith('#EXT-X-DATERANGE:') && !isAdMetadata(line) && !header.includes(line)) header.push(line);
         }
         const tail = lines.slice(keep).filter(line => !isAdMetadata(line) && !line.startsWith('#EXT-X-TWITCH-PREFETCH:'));
-        const text = [...header, ...tail].filter(line => !line.startsWith('#EXT-X-TWITCH-PREFETCH:')).join('\n');
-        if (hasAdTags(text)) return null;
+        const output = [...header, ...tail].filter(line => !line.startsWith('#EXT-X-TWITCH-PREFETCH:'));
+        if (hasAdTags(output.join('\n'))) return null;
+        // A date range needs a program-date anchor on a retained segment.
+        const hasProgramTime = output.some(line => line.startsWith('#EXT-X-PROGRAM-DATE-TIME:'));
+        const text = (hasProgramTime ? output : output.filter(line => !line.startsWith('#EXT-X-DATERANGE:'))).join('\n');
         return { text, heldUrls };
     }
     function serveNativeMidroll(streamInfo, playlist) {

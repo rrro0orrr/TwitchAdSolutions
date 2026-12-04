@@ -1710,7 +1710,8 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         const header = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-DISCONTINUITY-SEQUENCE:7\n';
         const ad = '#EXT-X-DATERANGE:ID="stitched-ad-fixture",CLASS="twitch-stitched-ad",START-DATE="2026-01-01T00:00:00Z",DURATION=2\n';
         const liveMarker = '#EXT-X-DATERANGE:ID="return",CLASS="twitch-stream-source",STREAM-SOURCE="live",START-DATE="2026-01-01T00:00:02Z"\n';
-        const prefix = '#EXT-X-DISCONTINUITY\n#EXTINF:2,ad\nhttps://fixture.invalid/held-ad.ts\n';
+        const prefix = '#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z\n'
+            + '#EXTINF:2,ad\nhttps://fixture.invalid/held-ad.ts\n';
         const tail = '#EXT-X-DISCONTINUITY\n#EXTINF:2,live\nhttps://fixture.invalid/live1.ts\n#EXTINF:2,live\nhttps://fixture.invalid/live2.ts\n';
         const held = header + ad + prefix + liveMarker + tail;
         const released = context.releaseHeldAdPlaylist(held);
@@ -1718,7 +1719,12 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         assert.match(released.text, /#EXT-X-MEDIA-SEQUENCE:101\n/);
         assert.match(released.text, /#EXT-X-DISCONTINUITY-SEQUENCE:8\n/);
         assert.ok(!released.text.includes('held-ad.ts'));
+        assert.doesNotMatch(released.text, /#EXT-X-(?:DATERANGE|PROGRAM-DATE-TIME):/);
         assert.ok(released.text.includes('#EXT-X-DISCONTINUITY\n#EXTINF:2,live'));
+        const liveTimestamp = '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:02Z';
+        const anchored = context.releaseHeldAdPlaylist(held.replace(tail, tail.replace('#EXTINF:2,live', liveTimestamp + '\n#EXTINF:2,live')));
+        assert.ok(anchored.text.includes(liveTimestamp));
+        assert.ok(anchored.text.includes(liveMarker));
         assert.equal(context.releaseHeldAdPlaylist(held.replace('#EXTINF:2,live\nhttps://fixture.invalid/live2.ts\n', '')), null);
         assert.equal(context.releaseHeldAdPlaylist(held.replace('#EXTINF:2,ad', '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,ad')), null);
         const failFetch = async () => { throw Error('unexpected backup fetch'); };
@@ -1733,6 +1739,17 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         const next = await context.processM3U8(url, markerless, failFetch);
         assert.match(next, /#EXT-X-MEDIA-SEQUENCE:101\n/);
         assert.ok(!next.includes('held-ad.ts'));
+        const adPart = '#EXT-X-PART:DURATION=0.5,URI="https://fixture.invalid/held-ad-part.m4s"\n';
+        const livePart = adPart.replace('held-ad-part', 'live-part');
+        const preload = '#EXT-X-PRELOAD-HINT:TYPE=PART,URI="https://fixture.invalid/next-part.m4s"\n';
+        const withParts = markerless.replace('#EXTINF:2,ad', adPart + '#EXTINF:2,ad')
+            .replace('#EXTINF:2,live', livePart + '#EXTINF:2,live') + preload;
+        const lowLatency = await context.processM3U8(url, withParts, failFetch);
+        assert.match(lowLatency, /#EXT-X-MEDIA-SEQUENCE:101\n/);
+        assert.match(lowLatency, /#EXT-X-DISCONTINUITY-SEQUENCE:8\n/);
+        assert.ok(!lowLatency.includes('held-ad'));
+        assert.ok(lowLatency.includes(livePart));
+        assert.ok(lowLatency.includes(preload));
         const unknown = markerless.replace('held-ad.ts', 'new-ad.ts');
         assert.equal(context.releaseHeldAdPlaylist(unknown, stream.EarlyReleaseHeldUrlsByPlaylist.get(url)), null);
     });
