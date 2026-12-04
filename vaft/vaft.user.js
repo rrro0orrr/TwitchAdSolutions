@@ -213,6 +213,9 @@
             AdEndBounceCount: 0,// Count of ad-marker bounces while PendingAdEndAt is alive — telemetry only
             ConsecutiveZeroStripBreaks: 0,
             NativeMidrollFallback: false,
+            NativeMidrollRetryAt: 0,
+            NativeMidrollUsedThisBreak: false,
+            EarlyReleaseHeldUrls: new Set(),
             CsaiOnlyThisBreak: false,
             // Strip state
             IsStrippingAdSegments: false,
@@ -420,6 +423,8 @@
                     ${getMatchedAdSignifiers.toString()}
                     ${notifyAdComplete.toString()}
                     ${serveNativeMidroll.toString()}
+                    ${isCleanMidrollBackup.toString()}
+                    ${releaseHeldAdPlaylist.toString()}
                     ${stripAdSegments.toString()}
                     ${resolvePlaylistUrls.toString()}
                     ${videoCodecFamily.toString()}
@@ -1219,6 +1224,66 @@
     function getMatchedAdSignifiers(textStr) {
         return AdSignifiers.filter((s) => textStr.includes(s));
     }
+    // A clean retry must actually contain live media, not just lack a DATERANGE.
+    function isCleanMidrollBackup(playlist) {
+        if (hasAdTags(playlist)) return false;
+        const lines = playlist.split(/\r?\n/);
+        let live = 0;
+        for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].startsWith('#EXTINF:')) continue;
+            const uri = (lines[i + 1] || '').trim();
+            if (!/,\s*live\s*$/.test(lines[i]) || !uri || uri.startsWith('#') ||
+                AdSegmentCache.has(uri) || AdSegmentURLPatterns.some(p => uri.includes(p))) return false;
+            live++;
+        }
+        return live > 0;
+    }
+    // Conservative adaptation of upstream early release: remove the held prefix,
+    // keep sequence numbers stable, and preserve discontinuity accounting.
+    // Complex segment metadata needs its own parser/fixtures; leave it untouched.
+    function releaseHeldAdPlaylist(playlist, knownHeldUrls = null) {
+        if (/^#EXT-X-(?:KEY|MAP|BYTERANGE|PART|PRELOAD-HINT|GAP|SKIP|CUE-[^:]*)(?::|$)/m.test(playlist)) return null;
+        const lines = playlist.split(/\r?\n/);
+        const segments = [];
+        for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].startsWith('#EXTINF:')) continue;
+            const uri = (lines[i + 1] || '').trim();
+            if (!uri || uri.startsWith('#')) return null;
+            let start = i;
+            while (start > 0 && /^#EXT-X-(?:PROGRAM-DATE-TIME:|DISCONTINUITY$|TWITCH-LIVE-SEQUENCE:)/.test(lines[start - 1])) start--;
+            segments.push({ start, uri, live: /,\s*live\s*$/.test(lines[i]) && !AdSegmentURLPatterns.some(p => uri.includes(p)) });
+        }
+        let dropped = segments.length;
+        while (dropped > 0 && segments[dropped - 1].live) dropped--;
+        if (dropped === 0 || segments.length - dropped < 2) return null;
+        const heldUrls = segments.slice(0, dropped).filter(seg => !seg.live).map(seg => seg.uri);
+        if (knownHeldUrls && heldUrls.some(uri => !knownHeldUrls.has(uri))) return null;
+        const seq = playlist.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/m);
+        if (!seq || !Number.isSafeInteger(Number(seq[1]) + dropped)) return null;
+        const first = segments[0].start;
+        const keep = segments[dropped].start;
+        const skippedDiscontinuities = lines.slice(first, keep).filter(line => line === '#EXT-X-DISCONTINUITY').length;
+        const isAdMetadata = line => /^#EXT-X-DATERANGE:/.test(line) && (
+            /CLASS="twitch-(?:stitched-ad|ad-quartile|maf-ad)"/.test(line) ||
+            (line.includes('CLASS="twitch-stream-source"') && !line.includes('STREAM-SOURCE="live"')));
+        const header = lines.slice(0, first).filter(line => !isAdMetadata(line) && !line.startsWith('#EXT-X-START:'));
+        const index = header.findIndex(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+        if (index === -1) return null;
+        header[index] = '#EXT-X-MEDIA-SEQUENCE:' + (Number(seq[1]) + dropped);
+        if (skippedDiscontinuities) {
+            const di = header.findIndex(line => line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+            const previous = di === -1 ? 0 : Number(header[di].split(':')[1]);
+            if (!Number.isSafeInteger(previous + skippedDiscontinuities)) return null;
+            const tag = '#EXT-X-DISCONTINUITY-SEQUENCE:' + (previous + skippedDiscontinuities);
+            if (di === -1) header.push(tag); else header[di] = tag;
+        }
+        // Retain the server's live marker even if it occurred in the removed prefix.
+        for (const line of lines.slice(first, keep)) {
+            if (line.startsWith('#EXT-X-DATERANGE:') && !isAdMetadata(line) && !header.includes(line)) header.push(line);
+        }
+        const tail = lines.slice(keep).filter(line => !isAdMetadata(line) && !line.startsWith('#EXT-X-TWITCH-PREFETCH:'));
+        return { text: [...header, ...tail].join('\n'), heldUrls };
+    }
     function serveNativeMidroll(streamInfo, playlist) {
         // The worker can already have marked these URLs during an earlier poll.
         // Allow the actual media through along with the original playlist.
@@ -1238,6 +1303,8 @@
         if (!streamInfo.NativeMidrollFallback) {
             console.log('[AD DEBUG] No clean midroll media available — continuing on the native stream for this break');
             streamInfo.NativeMidrollFallback = true;
+            streamInfo.NativeMidrollUsedThisBreak = true;
+            streamInfo.NativeMidrollRetryAt = Date.now() + 12000;
             streamInfo.ActiveBackupPlayerType = null;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.ConsecutiveAllStrippedPolls = 0;
@@ -1651,7 +1718,24 @@
         }
         const rawAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
         let haveAdTags = rawAdTags;
-        if (rawAdTags && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
+        // Only accelerate a confirmed return to live. Once released, keep the held
+        // prefix out of later markerless polls so MEDIA-SEQUENCE cannot go backward.
+        if (LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
+            const confirmed = rawAdTags && getLiveMarkerAdOver(textStr, 2).over;
+            const carry = !rawAdTags && streamInfo.EarlyReleaseHeldUrls.size > 0;
+            const released = confirmed || carry ? releaseHeldAdPlaylist(textStr, carry ? streamInfo.EarlyReleaseHeldUrls : null) : null;
+            if (released) {
+                for (const uri of released.heldUrls) {
+                    streamInfo.EarlyReleaseHeldUrls.add(uri);
+                    AdSegmentCache.set(uri, Date.now());
+                }
+                textStr = released.text;
+                haveAdTags = false;
+            } else if (!carry || !textStr.split(/\r?\n/).some(line => streamInfo.EarlyReleaseHeldUrls.has(line.trim()))) {
+                streamInfo.EarlyReleaseHeldUrls.clear();
+            }
+        }
+        if (haveAdTags && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
             const adOver = getLiveMarkerAdOver(textStr, 4);
             if (adOver.over) {
                 haveAdTags = false;
@@ -1726,7 +1810,12 @@
             if (!streamInfo.AdSegmentsSeenThisBreak && textStr.split(/\r?\n/).some(line => line.startsWith('#EXTINF') && !line.includes(',live'))) {
                 streamInfo.AdSegmentsSeenThisBreak = true;
             }
-            if (streamInfo.NativeMidrollFallback) return serveNativeMidroll(streamInfo, textStr);
+            const retryingNativeMidroll = streamInfo.NativeMidrollFallback;
+            if (retryingNativeMidroll) {
+                if (Date.now() < streamInfo.NativeMidrollRetryAt) return serveNativeMidroll(streamInfo, textStr);
+                streamInfo.NativeMidrollRetryAt = Date.now() + 12000;
+                console.log('[AD DEBUG] Native midroll fallback — bounded retry for clean backup');
+            }
             const nativeMidrollPlaylist = streamInfo.IsMidroll && SimulatedAdsDepth === 0 ? textStr : null;
             // Spoof ad-completion every ad-laden poll (not just break-start). Twitch
             // discloses each ad's DATERANGE only as that ad starts, so multi-ad pods
@@ -1756,7 +1845,7 @@
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
                 console.log('Ads will leak due to missing resolution info for ' + url);
-                return stripAdSegments(textStr, false, streamInfo, nativeMidrollPlaylist);
+                return retryingNativeMidroll ? serveNativeMidroll(streamInfo, textStr) : stripAdSegments(textStr, false, streamInfo, nativeMidrollPlaylist);
             }
             // AV1 parity: v68.5.0 added AV1 ('av0*') to the ModifiedM3U8 build on the master
             // side, but this media-playlist trigger still only matched hev/hvc — so a
@@ -1772,7 +1861,7 @@
             // path will handle this break instead.
             const postAdReentryGuardMs = 8000;
             const recentlyReloaded = streamInfo.LastPlayerReload && (Date.now() - streamInfo.LastPlayerReload) < postAdReentryGuardMs;
-            if (((isEnhanced && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8 && !recentlyReloaded) {
+            if (!retryingNativeMidroll && ((isEnhanced && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8 && !recentlyReloaded) {
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
                 postStreamMessage(streamInfo, {
@@ -1799,7 +1888,11 @@
                 streamInfo.CsaiOnlyThisBreak = false;
                 streamInfo.EscapeHatchFired = true;
             }
-            if (streamInfo.CsaiOnlyThisBreak && !streamInfo.IsUsingModifiedM3U8) {
+            // A CSAI-looking first poll is not proof that later polls remain live.
+            if (streamInfo.CsaiOnlyThisBreak && /^#EXTINF:(?![^\r\n]*,live\s*$)[^\r\n]+$/m.test(textStr)) {
+                streamInfo.CsaiOnlyThisBreak = false;
+            }
+            if (!retryingNativeMidroll && streamInfo.CsaiOnlyThisBreak && !streamInfo.IsUsingModifiedM3U8) {
                 if (IsAdStrippingEnabled) {
                     textStr = stripAdSegments(textStr, false, streamInfo, nativeMidrollPlaylist);
                     if (streamInfo.NativeMidrollFallback) return textStr;
@@ -1838,7 +1931,7 @@
             // MediaSource mixing from strip activity (no BLANK_MP4 injection, no recovery
             // segment replay), which users report produces fewer loading circles. Cost: extra
             // fetches on every ad break (token requests for each backup type tried).
-            if (!hasNonLiveSegment && !streamInfo.IsUsingModifiedM3U8 && !BackupSwapFirst) {
+            if (!retryingNativeMidroll && !hasNonLiveSegment && !streamInfo.IsUsingModifiedM3U8 && !BackupSwapFirst) {
                 streamInfo.CsaiOnlyThisBreak = true;// Mark break as confirmed CSAI so subsequent polls stay on the fast path
                 console.log('[AD DEBUG] CSAI fast path — all segments live, skipping backup search');
                 if (IsAdStrippingEnabled) {
@@ -1855,14 +1948,14 @@
                 return textStr;
             }
             const backupSearchStart = Date.now();
-            const backupSearchDeadline = backupSearchStart + BackupSearchTimeout;
+            const backupSearchDeadline = backupSearchStart + (retryingNativeMidroll ? Math.min(BackupSearchTimeout, 1500) : BackupSearchTimeout);
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
             let backupPlayerType = null;
             let backupM3u8 = null;
             let selectedBackupQuality = 'unknown';
             let fallbackM3u8 = null;
             // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
-            const isDoingMinimalRequests = streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime;
+            const isDoingMinimalRequests = !retryingNativeMidroll && streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime;
             const probedBackupTypes = new Set();// Types this search actually reached (FastAutoplayFirstTry arming)
             // Try pinned backup player type first if available
             // When PreferLowQualityBackup is enabled, append 'autoplay' (360p) as a last-resort
@@ -2041,6 +2134,10 @@
                             if (streamM3u8Response) {
                                 const m3u8Text = streamM3u8Response;
                                 if (m3u8Text) {
+                                    if (retryingNativeMidroll && !isCleanMidrollBackup(m3u8Text)) {
+                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
+                                        break;
+                                    }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
@@ -2127,6 +2224,14 @@
             // here to discard stale results.
             if (Date.now() >= streamInfo.BackupRetryAt) {
                 streamInfo.BackupRetryAt = backupM3u8 ? 0 : Date.now() + BackupRetryDelay;
+            }
+            if (retryingNativeMidroll) {
+                if (!backupM3u8 || !isCleanMidrollBackup(backupM3u8) || !streamInfo.IsShowingAd) {
+                    return serveNativeMidroll(streamInfo, textStr);
+                }
+                streamInfo.NativeMidrollFallback = false;
+                streamInfo.NativeMidrollRetryAt = 0;
+                console.log('[AD DEBUG] Native midroll fallback recovered — switching to verified live backup');
             }
             const useBackup = backupM3u8 && streamInfo.IsShowingAd;
             if (useBackup) textStr = backupM3u8;
@@ -2280,7 +2385,7 @@
                 }
                 const hadStrippedSegments = streamInfo.NumStrippedAdSegments > 0;
                 if (!hadStrippedSegments) {
-                    console.log('[AD DEBUG] Ad break ended with 0 segments stripped; ' + (streamInfo.AdSegmentsSeenThisBreak ? 'non-live segments observed' : 'no non-live segments observed') + (streamInfo.LastCommittedBackupPlayerType ? '; backup committed: ' + streamInfo.LastCommittedBackupPlayerType : '; no backup committed'));
+                    console.log('[AD DEBUG] Ad break ended with 0 segments stripped; ' + (streamInfo.AdSegmentsSeenThisBreak ? 'non-live segments observed' : 'no non-live segments observed') + (streamInfo.LastCommittedBackupPlayerType ? '; backup committed: ' + streamInfo.LastCommittedBackupPlayerType : '; no backup committed') + (streamInfo.NativeMidrollUsedThisBreak ? '; native fallback used (ads may have played)' : ''));
                 }
                 streamInfo.AdSegmentsSeenThisBreak = false;
                 const totalAllStrippedPolls = streamInfo.TotalAllStrippedPolls;
@@ -2302,6 +2407,8 @@
                 }
                 streamInfo.IsShowingAd = false;
                 streamInfo.NativeMidrollFallback = false;
+                streamInfo.NativeMidrollRetryAt = 0;
+                streamInfo.NativeMidrollUsedThisBreak = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
