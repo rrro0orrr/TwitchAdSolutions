@@ -1633,3 +1633,71 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         assert.equal(stream.IsShowingAd, false);
     });
 }
+
+for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
+    test('synthetic resilience: ' + file + ' re-probes native fallback only after cooldown and accepts only live media', async () => {
+        let now = 100000;
+        const { context, messages } = harness(file, { Date: class extends Date { static now() { return now; } } });
+        const { url, stream } = registerStream(context);
+        context.BackupPlayerTypes = ['site'];
+        const midroll = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n'
+            + '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n'
+            + '#EXTINF:2,ad\nhttps://fixture.invalid/native-ad.ts\n';
+        const markerlessAd = clean.replace(',live', ',ad').replace('/live.ts', '/backup-ad.ts');
+        const cleanBackup = clean.replace('/live.ts', '/backup-live.ts');
+        let response = markerlessAd, probes = 0;
+        context.getAccessToken = async () => {
+            probes++;
+            return Response.json({ data: { streamPlaybackAccessToken: { signature: 'fixture', value: 'fixture' } } });
+        };
+        const realFetch = async requestUrl => new URL(requestUrl).hostname === 'usher.ttvnw.net'
+            ? new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.4d4028",FRAME-RATE=60\nhttps://fixture.invalid/backup.m3u8\n')
+            : new Response(response);
+        Object.assign(stream, { IsShowingAd: true, IsMidroll: true, AdBreakStartedAt: now });
+        context.serveNativeMidroll(stream, midroll);
+        assert.equal(await context.processM3U8(url, midroll, realFetch), midroll);
+        assert.equal(probes, 0, 'cooldown must avoid repeated probes');
+        now += 12001;
+        assert.equal(await context.processM3U8(url, midroll, realFetch), midroll);
+        assert.ok(probes > 0, 'native fallback should not lock out clean alternatives for the entire break');
+        assert.equal(stream.NativeMidrollFallback, true);
+        assert.equal(stream.LastCommittedBackupPlayerType, null, 'markerless ad is not a clean backup');
+        response = cleanBackup;
+        now += 12001;
+        assert.equal(await context.processM3U8(url, midroll, realFetch), cleanBackup);
+        assert.equal(stream.NativeMidrollFallback, false);
+        assert.ok(stream.LastCommittedBackupPlayerType);
+        assert.ok(messages.some(message => message.event === 'backup-selected'));
+        assert.equal(stream.NativeMidrollUsedThisBreak, true);
+    });
+
+    test('synthetic resilience: ' + file + ' releases a held ad prefix without changing retained segment sequence', async () => {
+        const { context } = harness(file);
+        const { url, stream } = registerStream(context);
+        context.LiveMarkerBreakEnd = true;
+        const header = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-DISCONTINUITY-SEQUENCE:7\n';
+        const ad = '#EXT-X-DATERANGE:ID="stitched-ad-fixture",CLASS="twitch-stitched-ad",START-DATE="2026-01-01T00:00:00Z",DURATION=2\n';
+        const liveMarker = '#EXT-X-DATERANGE:ID="return",CLASS="twitch-stream-source",STREAM-SOURCE="live",START-DATE="2026-01-01T00:00:02Z"\n';
+        const prefix = '#EXT-X-DISCONTINUITY\n#EXTINF:2,ad\nhttps://fixture.invalid/held-ad.ts\n';
+        const tail = '#EXT-X-DISCONTINUITY\n#EXTINF:2,live\nhttps://fixture.invalid/live1.ts\n#EXTINF:2,live\nhttps://fixture.invalid/live2.ts\n';
+        const held = header + ad + prefix + liveMarker + tail;
+        const released = context.releaseHeldAdPlaylist(held);
+        assert.ok(released);
+        assert.match(released.text, /#EXT-X-MEDIA-SEQUENCE:101\n/);
+        assert.match(released.text, /#EXT-X-DISCONTINUITY-SEQUENCE:8\n/);
+        assert.ok(!released.text.includes('held-ad.ts'));
+        assert.ok(released.text.includes('#EXT-X-DISCONTINUITY\n#EXTINF:2,live'));
+        assert.equal(context.releaseHeldAdPlaylist(held.replace('#EXTINF:2,live\nhttps://fixture.invalid/live2.ts\n', '')), null);
+        assert.equal(context.releaseHeldAdPlaylist(held.replace('#EXTINF:2,ad', '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,ad')), null);
+        const failFetch = async () => { throw Error('unexpected backup fetch'); };
+        const output = await context.processM3U8(url, held, failFetch);
+        assert.equal(output, released.text);
+        assert.ok(context.AdSegmentCache.has('https://fixture.invalid/held-ad.ts'));
+        const markerless = header + prefix + tail;
+        const next = await context.processM3U8(url, markerless, failFetch);
+        assert.match(next, /#EXT-X-MEDIA-SEQUENCE:101\n/);
+        assert.ok(!next.includes('held-ad.ts'));
+        const unknown = markerless.replace('held-ad.ts', 'new-ad.ts');
+        assert.equal(context.releaseHeldAdPlaylist(unknown, stream.EarlyReleaseHeldUrls), null);
+    });
+}
