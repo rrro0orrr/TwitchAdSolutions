@@ -1226,7 +1226,7 @@
     }
     // A clean retry must actually contain live media, not just lack a DATERANGE.
     function isCleanMidrollBackup(playlist) {
-        if (hasAdTags(playlist)) return false;
+        if (hasAdTags(playlist) || /^#EXT-X-(?:ENDLIST|GAP)(?::|\s*$)/m.test(playlist)) return false;
         const lines = playlist.split(/\r?\n/);
         let live = 0;
         for (let i = 0; i < lines.length; i++) {
@@ -1282,7 +1282,9 @@
             if (line.startsWith('#EXT-X-DATERANGE:') && !isAdMetadata(line) && !header.includes(line)) header.push(line);
         }
         const tail = lines.slice(keep).filter(line => !isAdMetadata(line) && !line.startsWith('#EXT-X-TWITCH-PREFETCH:'));
-        return { text: [...header, ...tail].join('\n'), heldUrls };
+        const text = [...header, ...tail].filter(line => !line.startsWith('#EXT-X-TWITCH-PREFETCH:')).join('\n');
+        if (hasAdTags(text)) return null;
+        return { text, heldUrls };
     }
     function serveNativeMidroll(streamInfo, playlist) {
         // The worker can already have marked these URLs during an earlier poll.
@@ -1735,7 +1737,7 @@
                 streamInfo.EarlyReleaseHeldUrls.clear();
             }
         }
-        if (haveAdTags && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
+        if (haveAdTags && !streamInfo.NativeMidrollFallback && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
             const adOver = getLiveMarkerAdOver(textStr, 4);
             if (adOver.over) {
                 haveAdTags = false;
