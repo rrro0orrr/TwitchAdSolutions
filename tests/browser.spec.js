@@ -428,7 +428,8 @@ for (const script of scripts) {
                                 StreamInfos['fixture-channel'] = stream;
                                 StreamInfosByUrl[url] = stream;
                                 ActiveStreamInfo = stream;
-                                const ads = '#EXTM3U\\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\\n#EXT-X-MEDIA-SEQUENCE:100\\n#EXTINF:2.000,ad\\nhttps://www.twitch.tv/fixtures/stitched-ad.ts\\n';
+                                stream.RequestedAds.add('https://www.twitch.tv/fixtures/stitched-ad.ts');
+                                const ads = '#EXTM3U\\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="PREROLL"\\n#EXT-X-MEDIA-SEQUENCE:100\\n#EXTINF:2.000,ad\\nhttps://www.twitch.tv/fixtures/stitched-ad.ts\\n';
                                 for (let poll = 0; poll < 5; poll++) await processM3U8(url, ads, null);
                                 const early = messages.filter(message => message.key === 'ReloadPlayer').length;
                                 for (let sequence = 101; sequence <= 103; sequence++) {
@@ -755,15 +756,18 @@ for (const file of scripts.filter(script => script.file.includes('brave-fix')).m
     });
 }
 
-for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaft/vaft-ublock-origin.js',
-    'video-swap-new/video-swap-new.user.js', 'video-swap-new/video-swap-new-ublock-origin.js']) {
-    test('synthetic resilience: ' + file + ' preserves recovery numbering and blocks relative ad media inside its injected worker', async ({ page, context }) => {
+const relativeMediaFixtures = ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaft/vaft-ublock-origin.js',
+    'video-swap-new/video-swap-new.user.js', 'video-swap-new/video-swap-new-ublock-origin.js']
+    .flatMap(file => file.startsWith('vaft/') ? [[file, false], [file, true]] : [[file, false]]);
+for (const [file, nativeFallback] of relativeMediaFixtures) {
+    test('synthetic resilience: ' + file + (nativeFallback ? ' passes native midroll media through its injected worker'
+        : ' preserves recovery numbering and blocks relative ad media inside its injected worker'), async ({ page, context }) => {
         const state = await boot(page, context, file);
         await context.route('https://www.twitch.tv/fixtures/relative.m3u8', route => route.fulfill({
             contentType: 'application/vnd.apple.mpegurl',
-            body: '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:300\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n#EXTINF:2,ad\nblocked-ad.ts\n'
+            body: '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:300\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="' + (nativeFallback ? 'MIDROLL' : 'PREROLL') + '"\n#EXTINF:2,ad\nblocked-ad.ts\n'
         }));
-        const result = await page.evaluate(async () => {
+        const result = await page.evaluate(async nativeFallback => {
             const source = String.raw`
                 (async () => {
                     try {
@@ -784,11 +788,14 @@ for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaf
                         StreamInfos['fixture-channel'] = stream;
                         StreamInfosByUrl[url] = stream;
                         if (typeof ActiveStreamInfo !== 'undefined') ActiveStreamInfo = stream;
+                        const adUrl = 'https://www.twitch.tv/fixtures/blocked-ad.ts';
+                        stream.RequestedAds.add(adUrl);
+                        if (${JSON.stringify(nativeFallback)}) AdSegmentCache.set(adUrl, Date.now());
                         const media = await (await fetch(url)).text();
                         const uri = media.split('\n').find(line => line && !line.startsWith('#'));
                         const response = await fetch(new URL(uri, url).href);
                         const bytes = new Uint8Array(await response.arrayBuffer());
-                        self.postMessage({ fixture: true, segments, media, signature: Array.from(bytes.slice(4, 8)) });
+                        self.postMessage({ fixture: true, segments, media, signature: Array.from(bytes.slice(4, 8)), body: new TextDecoder().decode(bytes) });
                     } catch (error) { self.postMessage({ fixture: true, error: error.stack }); }
                 })();
             `;
@@ -799,14 +806,18 @@ for (const file of ['vaft/vaft.user.js', 'vaft/vaft-violentmonkey.user.js', 'vaf
                     worker.addEventListener('error', event => reject(new Error(event.message)), { once: true });
                 });
             } finally { worker.terminate(); }
-        });
+        }, nativeFallback);
         expect(result.error).toBeUndefined();
         expect(result.segments).toEqual([
             { url: 'https://www.twitch.tv/fixtures/live101.ts', sequence: 101 },
             { url: 'https://www.twitch.tv/fixtures/live102.ts', sequence: 102 }
         ]);
-        expect(result.signature).toEqual([102, 116, 121, 112]);
-        expect(state.requests.some(url => url.endsWith('/blocked-ad.ts'))).toBe(false);
+        if (nativeFallback) {
+            expect(result.body).toBe('original ad media');
+        } else {
+            expect(result.signature).toEqual([102, 116, 121, 112]);
+        }
+        expect(state.requests.some(url => url.endsWith('/blocked-ad.ts'))).toBe(nativeFallback);
     });
 }
 

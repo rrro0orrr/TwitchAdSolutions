@@ -192,6 +192,7 @@ twitch-videoad.js text/javascript
             PendingAdEndAt: 0,
             AdEndBounceCount: 0,
             ConsecutiveZeroStripBreaks: 0,
+            NativeMidrollFallback: false,
             CsaiOnlyThisBreak: false,
             IsStrippingAdSegments: false,
             NumStrippedAdSegments: 0,
@@ -388,6 +389,7 @@ twitch-videoad.js text/javascript
                     ${hasAdTags.toString()}
                     ${getMatchedAdSignifiers.toString()}
                     ${notifyAdComplete.toString()}
+                    ${serveNativeMidroll.toString()}
                     ${stripAdSegments.toString()}
                     ${resolvePlaylistUrls.toString()}
                     ${videoCodecFamily.toString()}
@@ -697,7 +699,7 @@ twitch-videoad.js text/javascript
                         const processAfter = async function(response) {
                             if (response.status === 200) {
                                 let playlist = await processM3U8(url, resolvePlaylistUrls(await response.text(), response.url || url), realFetch, requestId, requestedStream);
-                                if (BlockClientSideAds) {
+                                if (BlockClientSideAds && !requestedStream?.NativeMidrollFallback) {
                                     const stripped = stripClientSideAdMarkers(playlist);
                                     if (stripped !== playlist && !self.__tasLoggedMafStrip) {
                                         self.__tasLoggedMafStrip = true;
@@ -1157,8 +1159,45 @@ twitch-videoad.js text/javascript
     function getMatchedAdSignifiers(textStr) {
         return AdSignifiers.filter((s) => textStr.includes(s));
     }
+    function serveNativeMidroll(streamInfo, playlist) {
+        // The worker can already have marked these URLs during an earlier poll.
+        // Allow the actual media through along with the original playlist.
+        for (const rawLine of playlist.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (!line.startsWith('#')) {
+                AdSegmentCache.delete(line);
+            } else {
+                const uri = line.match(UriAttributeRegex)?.[1];
+                if (uri) AdSegmentCache.delete(uri);
+                if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                    AdSegmentCache.delete(line.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim());
+                }
+            }
+        }
+        if (!streamInfo.NativeMidrollFallback) {
+            console.log('[AD DEBUG] No clean midroll media available — continuing on the native stream for this break');
+            streamInfo.NativeMidrollFallback = true;
+            streamInfo.ActiveBackupPlayerType = null;
+            streamInfo.IsStrippingAdSegments = false;
+            streamInfo.ConsecutiveAllStrippedPolls = 0;
+            streamInfo.EarlyReloadTriggered = false;
+            streamInfo.EarlyReloadAwaitingResult = false;
+            postStreamMessage(streamInfo, {
+                key: 'UpdateAdBlockBanner',
+                isMidroll: true,
+                hasAds: true,
+                isStrippingAdSegments: false,
+                numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
+                activeBackupPlayerType: null
+            });
+        }
+        return playlist;
+    }
     // Remove ad segments from an m3u8 playlist and cache their URLs for replacement
-    function stripAdSegments(textStr, stripAllSegments, streamInfo) {
+    function stripAdSegments(textStr, stripAllSegments, streamInfo, nativeMidrollPlaylist) {
+        const adUrls = new Set();
+        const previouslyStripped = streamInfo.NumStrippedAdSegments;
         let hasStrippedAdSegments = false;
         let inCueOut = false;
         const liveSegments = [];
@@ -1217,14 +1256,14 @@ twitch-videoad.js text/javascript
             const isLiveSegment = line.includes(',live');
             if (i < lines.length - 1 && line.startsWith('#EXTINF') && (!isLiveSegment || stripAllSegments || AllSegmentsAreAdSegments || inCueOut)) {
                 const segmentUrl = lines[i + 1];
-                if (!AdSegmentCache.has(segmentUrl)) {
+                if (!AdSegmentCache.has(segmentUrl) && !adUrls.has(segmentUrl)) {
                     streamInfo.NumStrippedAdSegments++;
                 }
-                AdSegmentCache.set(segmentUrl, Date.now());
+                adUrls.add(segmentUrl);
                 hasStrippedAdSegments = true;
             } else if (i < lines.length - 1 && line.startsWith('#EXTINF') && AdSegmentURLPatterns.some((p) => lines[i + 1].includes(p))) {
                 console.log('[AD DEBUG] Ad segment detected via URL pattern: ' + lines[i + 1]);
-                AdSegmentCache.set(lines[i + 1], Date.now());
+                adUrls.add(lines[i + 1]);
                 hasStrippedAdSegments = true;
                 streamInfo.NumStrippedAdSegments++;
             } else if (i < lines.length - 1 && line.startsWith('#EXTINF') && isLiveSegment) {
@@ -1235,8 +1274,8 @@ twitch-videoad.js text/javascript
                 // Without this, the player may use the parts path to fetch ad media via low-latency.
                 const partUriMatch = line.match(UriAttributeRegex);
                 const partUri = partUriMatch ? partUriMatch[1] : '';
-                if (partUri && (AdSegmentCache.has(partUri) || AdSegmentURLPatterns.some((p) => partUri.includes(p)))) {
-                    AdSegmentCache.set(partUri, Date.now());
+                if (partUri && (adUrls.has(partUri) || AdSegmentCache.has(partUri) || AdSegmentURLPatterns.some((p) => partUri.includes(p)))) {
+                    adUrls.add(partUri);
                     lines[i] = '';
                     hasStrippedAdSegments = true;
                 }
@@ -1258,8 +1297,8 @@ twitch-videoad.js text/javascript
                     const hintMatch = line.match(/URI="([^"]+)"/);
                     hintUrl = hintMatch ? hintMatch[1] : '';
                 }
-                if (hintUrl && (AdSegmentCache.has(hintUrl) || AdSegmentURLPatterns.some((p) => hintUrl.includes(p)))) {
-                    AdSegmentCache.set(hintUrl, Date.now());
+                if (hintUrl && (adUrls.has(hintUrl) || AdSegmentCache.has(hintUrl) || AdSegmentURLPatterns.some((p) => hintUrl.includes(p)))) {
+                    adUrls.add(hintUrl);
                     hasStrippedAdSegments = true;
                 }
             }
@@ -1335,6 +1374,7 @@ twitch-videoad.js text/javascript
             const recentReloadReentry = streamInfo.LastPlayerReload && (Date.now() - streamInfo.LastPlayerReload) < 8000;
             if (streamInfo.LastCleanNativeM3U8 && snapshotAge <= 1500 && !recentReloadReentry && !hasAdTags(streamInfo.LastCleanNativeM3U8)) {
                 console.log('[AD DEBUG] All segments stripped — reusing last clean native playlist (' + snapshotAge + 'ms old)');
+                for (const url of adUrls) AdSegmentCache.set(url, Date.now());
                 streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
                 return streamInfo.LastCleanNativeM3U8;
             }
@@ -1349,6 +1389,10 @@ twitch-videoad.js text/javascript
                     ...streamInfo.RecoverySegments.flatMap(segment => [segment.extinf, segment.url])
                 ].join('\n');
                 lines.splice(0, lines.length, ...recovery.split('\n'));
+            } else if (nativeMidrollPlaylist && (/^#EXTINF:[^\n]*\n(?:#(?!EXT-X-GAP\b)[^\n]*\n)*[^#\s]/m.test(nativeMidrollPlaylist)
+                || /^#EXT-X-PART:(?![^\n]*\bGAP=YES\b).*URI="[^"]+"/m.test(nativeMidrollPlaylist))) {
+                streamInfo.NumStrippedAdSegments = previouslyStripped;
+                return serveNativeMidroll(streamInfo, nativeMidrollPlaylist);
             }
         } else if (liveSegments.length > 0) {
             // Reset freeze counter when live segments are available
@@ -1356,6 +1400,7 @@ twitch-videoad.js text/javascript
         }
         streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
         const now = Date.now();
+        for (const url of adUrls) AdSegmentCache.set(url, now);
         // Throttle cache prune to once per 60s. The 120s TTL gives plenty of headroom
         // and scanning the full cache on every m3u8 poll adds up during heavy ad break
         // sequences (LL-HLS can poll multiple times per second). Ported from TTV-AB.
@@ -1587,7 +1632,7 @@ twitch-videoad.js text/javascript
                 resetAdEndTracking(streamInfo);
             }
             streamInfo.CleanPlaylistCount = 0;
-            streamInfo.IsMidroll = textStr.includes('"MIDROLL"') || textStr.includes('"midroll"');
+            streamInfo.IsMidroll = (streamInfo.IsShowingAd && streamInfo.IsMidroll) || /"midroll"/i.test(textStr);
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
@@ -1617,6 +1662,8 @@ twitch-videoad.js text/javascript
             if (!streamInfo.AdSegmentsSeenThisBreak && textStr.split(/\r?\n/).some(line => line.startsWith('#EXTINF') && !line.includes(',live'))) {
                 streamInfo.AdSegmentsSeenThisBreak = true;
             }
+            if (streamInfo.NativeMidrollFallback) return serveNativeMidroll(streamInfo, textStr);
+            const nativeMidrollPlaylist = streamInfo.IsMidroll && SimulatedAdsDepth === 0 ? textStr : null;
             // Spoof ad-completion every ad-laden poll (not just break-start). Twitch
             // discloses each ad's DATERANGE only as that ad starts, so multi-ad pods
             // surface one ad per poll — notifyAdComplete dedups via SpoofedAdIds so
@@ -1645,7 +1692,7 @@ twitch-videoad.js text/javascript
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
                 console.log('Ads will leak due to missing resolution info for ' + url);
-                return stripAdSegments(textStr, false, streamInfo);
+                return stripAdSegments(textStr, false, streamInfo, nativeMidrollPlaylist);
             }
             // AV1 parity: v68.5.0 added AV1 ('av0*') to the ModifiedM3U8 build on the master
             // side, but this media-playlist trigger still only matched hev/hvc — so a
@@ -1690,7 +1737,8 @@ twitch-videoad.js text/javascript
             }
             if (streamInfo.CsaiOnlyThisBreak && !streamInfo.IsUsingModifiedM3U8) {
                 if (IsAdStrippingEnabled) {
-                    textStr = stripAdSegments(textStr, false, streamInfo);
+                    textStr = stripAdSegments(textStr, false, streamInfo, nativeMidrollPlaylist);
+                    if (streamInfo.NativeMidrollFallback) return textStr;
                 }
                 // This path returns before backup search, so it checks the shared reload budget here.
                 if (streamInfo.EarlyReloadAwaitingResult) {
@@ -1747,6 +1795,7 @@ twitch-videoad.js text/javascript
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
             let backupPlayerType = null;
             let backupM3u8 = null;
+            let selectedBackupQuality = 'unknown';
             let fallbackM3u8 = null;
             // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
             const isDoingMinimalRequests = streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime;
@@ -1947,7 +1996,7 @@ twitch-videoad.js text/javascript
                                         }
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
-                                        postStreamMessage(streamInfo, { key: 'TASDiagnostic', event: 'backup-selected', playerType, quality: backupQuality, durationMs: Date.now() - backupSearchStart });
+                                        selectedBackupQuality = backupQuality;
                                         break;
                                     }
                                     if (hasAdTags(m3u8Text)) {
@@ -1960,7 +2009,7 @@ twitch-videoad.js text/javascript
                                     if (isFullyCachedPlayerType || isDoingMinimalRequests) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
-                                        postStreamMessage(streamInfo, { key: 'TASDiagnostic', event: 'backup-selected', playerType, quality: backupQuality, durationMs: Date.now() - backupSearchStart });
+                                        selectedBackupQuality = backupQuality;
                                         break;
                                     }
                                     // Cycle through all player types looking for a clean backup. Only commit
@@ -1970,10 +2019,10 @@ twitch-videoad.js text/javascript
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
                                     if (hasAdTags(m3u8Text) && playerTypeIndex >= playerTypesToTry.length - 1) {
-                                        console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as last-resort fallback (strip+recovery path will engage)');
+                                        console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as a last-resort candidate');
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
-                                        postStreamMessage(streamInfo, { key: 'TASDiagnostic', event: 'backup-selected', playerType, quality: backupQuality, durationMs: Date.now() - backupSearchStart });
+                                        selectedBackupQuality = backupQuality;
                                         break;
                                     }
                                 }
@@ -2015,8 +2064,17 @@ twitch-videoad.js text/javascript
             if (Date.now() >= streamInfo.BackupRetryAt) {
                 streamInfo.BackupRetryAt = backupM3u8 ? 0 : Date.now() + BackupRetryDelay;
             }
-            if (backupM3u8 && streamInfo.IsShowingAd) {
-                textStr = backupM3u8;
+            const useBackup = backupM3u8 && streamInfo.IsShowingAd;
+            if (useBackup) textStr = backupM3u8;
+            const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
+            if (IsAdStrippingEnabled || stripEnhanced) {
+                textStr = stripAdSegments(textStr, stripEnhanced, streamInfo, nativeMidrollPlaylist);
+                if (streamInfo.NativeMidrollFallback) return textStr;
+            } else if (!backupM3u8) {
+                console.log('[AD DEBUG] Ad stripping disabled and no backup — ads WILL show');
+            }
+            if (useBackup) {
+                postStreamMessage(streamInfo, { key: 'TASDiagnostic', event: 'backup-selected', playerType: backupPlayerType, quality: selectedBackupQuality, durationMs: Date.now() - backupSearchStart });
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
@@ -2071,13 +2129,6 @@ twitch-videoad.js text/javascript
                 console.log('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
             } else {
                 console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', '));
-            }
-            // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
-            const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
-            if (IsAdStrippingEnabled || stripEnhanced) {
-                textStr = stripAdSegments(textStr, stripEnhanced, streamInfo);
-            } else if (!backupM3u8) {
-                console.log('[AD DEBUG] Ad stripping disabled and no backup — ads WILL show');
             }
             // Log reload outcome on the poll after early reload triggered
             if (streamInfo.EarlyReloadAwaitingResult) {
@@ -2186,6 +2237,7 @@ twitch-videoad.js text/javascript
                     streamInfo.ConsecutiveZeroStripBreaks = 0;
                 }
                 streamInfo.IsShowingAd = false;
+                streamInfo.NativeMidrollFallback = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
@@ -2283,6 +2335,7 @@ twitch-videoad.js text/javascript
                 }
             }
         }
+        if (streamInfo.NativeMidrollFallback) return serveNativeMidroll(streamInfo, textStr);
         postStreamMessage(streamInfo, {
             key: 'UpdateAdBlockBanner',
             isMidroll: streamInfo.IsMidroll,
