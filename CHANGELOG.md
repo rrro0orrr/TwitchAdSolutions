@@ -1,3 +1,7 @@
+## Unreleased
+
+- Version VAFT's native midroll fallback as 68.5.59 and report that version in the settings and diagnostic export.
+
 ## v68.5.58 (2026-12-03)
 
 - Fail open to the original playlist if ad-processing code throws; preserve rejections for network failures, player aborts, and strip's blank-segment substitution.
