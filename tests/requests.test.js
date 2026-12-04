@@ -25,6 +25,25 @@ for (const file of mainFiles.filter(file => file.startsWith('video-swap-new'))) 
 }
 
 for (const file of mainFiles.filter(file => file.startsWith('vaft'))) {
+    test('synthetic resilience: CSAI logs distinguish a disabled setting from an uncovered host in ' + file, async () => {
+        const logs = [];
+        const window = { fetch: async () => new Response('passed') };
+        const context = harness(file, {
+            window, console: { log: line => logs.push(line) },
+            playerBufferState: {}, csaiRequestCounts: Object.create(null)
+        });
+        context.hookFetch();
+        const covered = 'https://edge.ads.twitch.tv/ads';
+        await assert.rejects(window.fetch(covered + '?bp=preroll'), /Failed to fetch/);
+        assert.match(logs.at(-1), /BLOCKED/);
+        const uncovered = await window.fetch('https://other.amazon-adsystem.com/ads');
+        assert.equal(await uncovered.text(), 'passed');
+        assert.match(logs.at(-1), /let through \(outside CSAI blocking rules\)/);
+        context.BlockClientSideAds = false;
+        assert.equal(await (await window.fetch(covered + '?bp=midroll')).text(), 'passed');
+        assert.match(logs.at(-1), /let through \(blockClientSideAds is off\)/);
+    });
+
     test('synthetic resilience: redirected master resolves all URI forms in ' + file, async () => {
         const master = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="audio",URI="audio/index.m3u8"\n'
             + '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="avc1.4d4028"\nvideo/index.m3u8\n';

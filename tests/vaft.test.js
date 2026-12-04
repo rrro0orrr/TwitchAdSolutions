@@ -1703,6 +1703,45 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         assert.equal(stream.NativeMidrollUsedThisBreak, true);
     });
 
+    test('synthetic resilience: ' + file + ' rotates bounded midroll probes and reports the types reached', async () => {
+        let now = 100000;
+        const logs = [];
+        const { context, messages } = harness(file, {
+            Date: class extends Date { static now() { return now; } },
+            console: { log: line => logs.push(line) }
+        });
+        const { url, stream } = registerStream(context);
+        context.BackupPlayerTypes = ['site', 'embed'];
+        const ad = clean.replace('#EXTINF:2.000,live', '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n#EXTINF:2.000,ad');
+        const backup = clean.replace('/live.ts', '/backup-live.ts');
+        context.getAccessToken = async (channel, type) => {
+            if (stream.NativeMidrollFallback && type !== 'embed') now += 1500;
+            return Response.json({ data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } } });
+        };
+        const realFetch = async requestUrl => {
+            const request = new URL(requestUrl);
+            if (request.hostname === 'usher.ttvnw.net') {
+                return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.4d4028",FRAME-RATE=60\n'
+                    + 'https://fixture.invalid/' + request.searchParams.get('token') + '.m3u8\n');
+            }
+            return new Response(stream.NativeMidrollFallback && request.pathname === '/embed.m3u8' ? backup : ad);
+        };
+
+        assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+        assert.equal(stream.NativeMidrollFallback, true);
+        messages.length = 0;
+        for (const type of ['autoplay', 'site']) {
+            now += 12001;
+            assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+            assert.match(logs.at(-1), new RegExp('Probed: ' + type + '$'));
+        }
+        now += 12001;
+        assert.equal(await context.processM3U8(url, ad, realFetch), backup);
+        assert.equal(stream.ActiveBackupPlayerType, 'embed');
+        assert.deepEqual(messages.filter(message => message.event === 'backup-attempt').map(message => message.playerType),
+            ['autoplay', 'site', 'embed']);
+    });
+
     test('synthetic resilience: ' + file + ' releases a held ad prefix without changing retained segment sequence', async () => {
         const { context } = harness(file);
         const { url, stream } = registerStream(context);
