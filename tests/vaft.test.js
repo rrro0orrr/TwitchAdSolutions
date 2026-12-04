@@ -623,7 +623,7 @@ for (const file of files) {
 
     test('synthetic resilience: ' + file + ' keeps early reload budgets on sticky and backup-search paths', async () => {
         for (const sticky of [false, true]) {
-            for (const [cacheSize, threshold, expected] of [[0, 3, 2], [3, 3, 1], [0, 0, 0]]) {
+            for (const [cacheSize, threshold, expected] of [[0, 3, 0], [3, 3, 1], [0, 0, 0]]) {
                 const { context, messages } = harness(file);
                 context.BackupPlayerTypes = [];
                 context.PreferLowQualityBackup = false;
@@ -1579,5 +1579,57 @@ for (const file of files) {
         values.clear();
         notify(null, null);
         assert.equal(localStorage.getItem('video-quality'), null);
+    });
+}
+
+for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
+    test('synthetic resilience: ' + file + ' keeps native playback when every midroll backup has ads', async () => {
+        const { context, messages } = harness(file);
+        const { url, stream } = registerStream(context);
+        context.BackupPlayerTypes = ['site', 'popout', 'mobile_web', 'embed'];
+        const tokens = [];
+        context.getAccessToken = async (channel, type) => {
+            tokens.push(type);
+            return Response.json({ data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } } });
+        };
+        const midroll = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n'
+            + '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL",X-TV-TWITCH-AD-POD-LENGTH="8"\n'
+            + '#EXT-X-PART:DURATION=0.5,URI="https://fixture.invalid/native-part.m4s"\n'
+            + '#EXTINF:2,ad\nhttps://fixture.invalid/native-ad.ts\n';
+        const backup = midroll.replaceAll('/native-', '/backup-');
+        const realFetch = async requestUrl => {
+            if (new URL(requestUrl).hostname === 'usher.ttvnw.net') {
+                return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.4d4028",FRAME-RATE=60\nhttps://fixture.invalid/backup.m3u8\n');
+            }
+            return new Response(backup);
+        };
+        for (const path of ['native-ad.ts', 'native-part.m4s', 'unrelated-ad.ts']) {
+            context.AdSegmentCache.set('https://fixture.invalid/' + path, Date.now());
+        }
+
+        assert.equal(await context.processM3U8(url, midroll, realFetch), midroll);
+        assert.ok(tokens.includes('autoplay'));
+        assert.equal(stream.NativeMidrollFallback, true);
+        assert.equal(stream.ActiveBackupPlayerType, null);
+        assert.equal(stream.LastCommittedBackupPlayerType, null);
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/native-ad.ts'), false);
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/native-part.m4s'), false);
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/unrelated-ad.ts'), true);
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/backup-ad.ts'), false);
+
+        const probes = tokens.length;
+        for (let poll = 0; poll < 8; poll++) {
+            const next = midroll.replace(',TYPE="MIDROLL"', '').replace('native-ad.ts', 'next-ad.ts');
+            assert.equal(await context.processM3U8(url, next, realFetch), next);
+        }
+        assert.equal(tokens.length, probes);
+        assert.equal(messages.some(message => message.key === 'ReloadPlayer' || message.event === 'backup-selected'), false);
+
+        for (let sequence = 101; sequence <= 103; sequence++) {
+            const live = clean.replace('SEQUENCE:100', 'SEQUENCE:' + sequence);
+            assert.equal(await context.processM3U8(url, live, realFetch), live);
+        }
+        assert.equal(stream.NativeMidrollFallback, false);
+        assert.equal(stream.IsShowingAd, false);
     });
 }
