@@ -6778,6 +6778,64 @@ function realRotation() {
     });
 }
 
+// Ported from the backup-search resume fix — "resume VAFT backup rotation sooner after a timeout" —
+// whose target was the native-ad-serve retry path gated by NativeAdRetryAt/BackupRetryAt. Upstream
+// has since removed that whole path, so no runtime change survived as a port: what remained of the
+// change is its intent, which upstream now achieves with two replacements for it — a per-type
+// failure lockout (5s, down from 15s in TTV-AB/GosuDRM v8.0.0 — same "resume sooner" reasoning)
+// and an explicit all-ad hold whose expiry does a full re-search. The per-type gate was previously
+// unpinned: nothing here tested WHEN a locked-out type becomes eligible again, only that it fails
+// and caches. This section pins that boundary at exactly its expiry and asserts the stall gates
+// themselves stay removed, so an edit reintroducing them without a resume guard fails loudly
+// instead of shipping a 12s rotation stall like the one this fix was written for.
+function rotationResumeGuards() {
+    console.log('--- backup-search resume: lockouts expire exactly, stall gates stay out ---');
+    const braceBlock = (src, startText) => {
+        const at = src.indexOf(startText);
+        if (at === -1) { throw new Error('not found: ' + startText.slice(0, 60)); }
+        let depth = 0, seen = false;
+        for (let i = at; i < src.length; i++) {
+            if (src[i] === '{') { depth++; seen = true; }
+            else if (src[i] === '}') { depth--; if (seen && depth === 0) { return src.slice(at, i + 1); } }
+        }
+        throw new Error('unbalanced: ' + startText.slice(0, 60));
+    };
+    // `continue` cannot execute outside a loop, so the shipped gate is evaluated inside one probe
+    // iteration: not continuing marks __probed, and only falling past the loop (the continue)
+    // reports the type as locked.
+    const runLockoutGate = (fnSrc, failedAtMap, now) => {
+        const gate = braceBlock(fnSrc, 'if (failedAt &&');
+        return new Function('streamInfo', 'realPlayerType', '__now',
+            'let __probed = false;\n' +
+            'let failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);\n' +
+            'const Date = { now: () => __now };\n' +
+            'for (let __probe = 0; __probe < 1; __probe++) {\n' + gate + '\n__probed = true;\n}\nreturn __probed;'
+        )({ FailedBackupPlayerTypes: new Map(failedAtMap) }, 'site', now);
+    };
+    for (const file of VAFT) {
+        const fnSrc = extractFunction(file, 'processM3U8');
+        check(file + ': a type locked out moments ago is probed again the instant its lockout expires', () => {
+            // The old fix's whole point: rotation resumes at the short gate rather than after a
+            // long native-retry deadline. These boundaries pin exactly when, and fail if the
+            // window ever shifts without an update here.
+            assert.strictEqual(runLockoutGate(fnSrc, [['site', -4999]], 0), false, 'still locked 1ms before expiry');
+            assert.strictEqual(runLockoutGate(fnSrc, [['site', -5000]], 0), true, 'probed the instant it expires');
+            assert.strictEqual(runLockoutGate(fnSrc, [], 0), true, 'a never-failed type is always probed');
+        });
+        check(file + ': the retry stall gates that made rotation wait are not in these scripts', () => {
+            // This fix patched NativeAdRetryAt — a 12s native-ad-retry deadline that blocked backup
+            // re-search — and its BackupRetryAt companion. Upstream removed the entire serve-native
+            // path instead, so neither exists here. A future edit reintroducing either without a
+            // resume guard reproduces the stall this section was ported to pin out.
+            for (const name of ['NativeAdRetryAt', 'BackupRetryAt', 'serveNativeAd', 'retryingNativeAd']) {
+                assert.ok(!fnSrc.includes(name), file + ': processM3U8 contains ' + name +
+                    ' — if the native-retry path is returning, port its resume guard with it');
+                assert.ok(!read(file).includes(name), file + ': shipped script contains ' + name);
+            }
+        });
+    }
+}
+
 // The first complete 30s ad captured contiguously (2026-12-02). Synthetic inputs elsewhere in this
 // file must never borrow from it: it is a real user capture, committed only after redaction.
 function realComplete30() {
@@ -7865,6 +7923,7 @@ asyncChecks.then(() => {
     uboResourceParse();
     realWarn();
     realRotation();
+    rotationResumeGuards();
     realComplete30();
     realTwoAdPod();
     tailReferenceEnd();
