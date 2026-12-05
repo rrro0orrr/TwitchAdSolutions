@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 147;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 148;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1991,7 +1991,8 @@ twitch-videoad.js text/javascript
             // list index (2, once 'autoplay'), which after the reorders above was an arbitrary type and
             // skipped the pinned one. Stay on the type this break already committed (warm cache, no
             // source change); otherwise the head of the order built above is used.
-            if (isDoingMinimalRequests) {
+            // Keep a playable autoplay backup for the rest of the break.
+            if (isDoingMinimalRequests || (!retryingNativeAd && streamInfo.ActiveBackupPlayerType === 'autoplay')) {
                 const committedIndex = streamInfo.LastCommittedBackupPlayerType ? playerTypesToTry.indexOf(streamInfo.LastCommittedBackupPlayerType) : -1;
                 if (committedIndex > 0) {
                     playerTypesToTry.splice(committedIndex, 1);
@@ -2082,13 +2083,23 @@ twitch-videoad.js text/javascript
                             const backupQuality = backupAttributes.RESOLUTION || 'unknown';
                             const streamM3u8Response = await fetchPlaylist(streamM3u8Url, realFetch, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()), true);
                             if (streamM3u8Response) {
-                                const m3u8Text = streamM3u8Response;
+                                let m3u8Text = streamM3u8Response;
                                 if (m3u8Text) {
-                                    const backupHasAds = hasAdTags(m3u8Text);
+                                    let backupHasAds = hasAdTags(m3u8Text);
                                     if (backupHasAds && !streamInfo.LoggedBackupAdsByType?.has(playerType)) {
                                         streamInfo.LoggedBackupAdsByType ??= new Set();
                                         streamInfo.LoggedBackupAdsByType.add(playerType);
                                         console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
+                                    }
+                                    // A 360p backup can retain an ad prefix after live media returns.
+                                    if (SimulatedAdsDepth === 0 && realPlayerType === 'autoplay' && backupQuality.endsWith('x360') &&
+                                        currentCodecFamily !== 'unknown' && videoCodecFamily(backupAttributes.CODECS) === currentCodecFamily &&
+                                        !isCleanAdBackup(m3u8Text)) {
+                                        const released = releaseHeldAdPlaylist(m3u8Text);
+                                        if (released && isCleanAdBackup(released.text)) {
+                                            m3u8Text = released.text;
+                                            backupHasAds = false;
+                                        }
                                     }
                                     // While the player is polling an enhanced variant, only splice
                                     // verified live media in the same codec family.
@@ -4656,7 +4667,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.62');
+        initializeTASControls('vaft', '68.5.63');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

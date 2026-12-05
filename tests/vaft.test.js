@@ -1665,6 +1665,61 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
 }
 
 for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
+    test('synthetic resilience: ' + file + ' keeps playable 360p until the native ad break ends', async () => {
+        let now = 100000;
+        const { context, messages } = harness(file, {
+            Date: class extends Date { static now() { return now; } },
+            fetch: async () => new Response()
+        });
+        const { url, stream } = registerStream(context);
+        context.BackupPlayerTypes = ['site'];
+        const ad = clean.replace('#EXTINF:2.000,live',
+            '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="PREROLL"\n#EXTINF:2.000,ad');
+        const markedAutoplay = ad.replace('/live.ts', '/autoplay-ad.ts');
+        const autoplayTail = '#EXTINF:2,live\nhttps://fixture.invalid/360-a.ts\n#EXTINF:2,live\nhttps://fixture.invalid/360-b.ts\n';
+        let autoplay = markedAutoplay;
+        let site = ad;
+        context.getAccessToken = async (channel, type) => Response.json({
+            data: { streamPlaybackAccessToken: { signature: 'fixture', value: type } }
+        });
+        const realFetch = async requestUrl => {
+            const request = new URL(requestUrl);
+            if (request.hostname === 'usher.ttvnw.net') {
+                const type = request.searchParams.get('token');
+                const resolution = type === 'autoplay' ? '640x360' : '1920x1080';
+                return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=' + resolution
+                    + ',CODECS="avc1.4d4028",FRAME-RATE=60\nhttps://fixture.invalid/' + type + '.m3u8\n');
+            }
+            return new Response(request.pathname === '/autoplay.m3u8' ? autoplay : site);
+        };
+        assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+        assert.equal(stream.NativeAdFallback, true);
+
+        now += 12001;
+        autoplay += autoplayTail;
+        const first360 = await context.processM3U8(url, ad, realFetch);
+        assert.ok(first360.endsWith(autoplayTail), 'backup should contain the live 360p tail');
+        assert.match(first360, /#EXT-X-MEDIA-SEQUENCE:101/);
+        assert.doesNotMatch(first360, /autoplay-ad\.ts|stitched-ad/);
+        assert.equal(stream.NativeAdFallback, false);
+
+        site = clean;
+        const nextTail = autoplayTail.replace('360-b.ts', '360-c.ts').replace('360-a.ts', '360-b.ts');
+        autoplay = clean.slice(0, clean.indexOf('#EXTINF:')).replace('SEQUENCE:100', 'SEQUENCE:102') + nextTail;
+        assert.equal(await context.processM3U8(url, ad, realFetch), autoplay);
+        const selected = messages.filter(message => message.event === 'backup-selected');
+        assert.deepEqual(selected.map(({ playerType, quality }) => [playerType, quality]),
+            [['autoplay', '640x360'], ['autoplay', '640x360']]);
+        assert.equal(messages.some(message => message.key === 'ReloadPlayer'), false);
+
+        for (let sequence = 101; sequence <= 103; sequence++) {
+            const native = clean.replace('SEQUENCE:100', 'SEQUENCE:' + sequence);
+            assert.equal(await context.processM3U8(url, native, realFetch), native);
+        }
+        assert.equal(stream.IsShowingAd, false);
+        assert.ok(messages.some(message => message.key === 'ReloadPlayer' && message.kind === 'early'));
+    });
+
     test('synthetic resilience: ' + file + ' re-probes native fallback only after cooldown and accepts only live media', async () => {
         let now = 100000;
         const { context, messages } = harness(file, { Date: class extends Date { static now() { return now; } } });
