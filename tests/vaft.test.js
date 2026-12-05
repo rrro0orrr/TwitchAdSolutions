@@ -1665,6 +1665,32 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
 }
 
 for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
+    test('synthetic resilience: ' + file + ' stops replaying an exhausted recovery segment', async () => {
+        let now = 100000;
+        const { context } = harness(file, { Date: class extends Date { static now() { return now; } } });
+        const { url, stream } = registerStream(context);
+        context.BackupPlayerTypes = [];
+        context.PreferLowQualityBackup = false;
+        const adOnly = clean.replace('#EXTINF:2.000,live',
+            '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",TYPE="MIDROLL"\n#EXTINF:2.000,ad')
+            .replace('/live.ts', '/native-ad.ts');
+        const mixed = adOnly + '#EXTINF:2.000,live\nhttps://fixture.invalid/recovery.ts\n';
+
+        await context.processM3U8(url, mixed, null);
+        now += 1000;
+        const cached = await context.processM3U8(url, adOnly, null);
+        assert.match(cached, /recovery\.ts/);
+        assert.equal(stream.NativeAdFallback, false);
+
+        now += 500;
+        await context.processM3U8(url, mixed, null);
+        now += 500;
+        assert.equal(await context.processM3U8(url, adOnly, null), adOnly,
+            'use the playable native playlist once the unchanged recovery segment is exhausted');
+        assert.equal(stream.NativeAdFallback, true);
+        assert.equal(context.AdSegmentCache.has('https://fixture.invalid/native-ad.ts'), false);
+    });
+
     test('synthetic resilience: ' + file + ' keeps playable 360p until the native ad break ends', async () => {
         let now = 100000;
         const { context, messages } = harness(file, {

@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 148;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 149;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1401,8 +1401,11 @@ twitch-videoad.js text/javascript
         if (liveSegments.length > 0) {
             let first = liveSegments.length - 1;
             while (first > 0 && liveSegments[first].number === liveSegments[first - 1].number + 1) first--;
+            // Repeated polls of the same live tail do not replenish the playback budget.
+            if (streamInfo.RecoverySegments?.at(-1)?.url !== liveSegments.at(-1).url) {
+                streamInfo.RecoverySegmentsAt = Date.now();
+            }
             streamInfo.RecoverySegments = liveSegments.slice(Math.max(first, liveSegments.length - 6));
-            streamInfo.RecoverySegmentsAt = Date.now();
             const start = streamInfo.RecoverySegments[0];
             const end = streamInfo.RecoverySegments[streamInfo.RecoverySegments.length - 1];
             const seq = Number((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1] || 0);
@@ -1454,8 +1457,14 @@ twitch-videoad.js text/javascript
                 streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
                 return streamInfo.LastCleanNativeM3U8;
             }
-            // Fallback: per-segment recovery cache (existing behavior)
-            if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
+            const nativePlayable = nativeAdPlaylist && (/^#EXTINF:[^\n]*\n(?:#(?!EXT-X-GAP\b)[^\n]*\n)*[^#\s]/m.test(nativeAdPlaylist)
+                || /^#EXT-X-PART:(?![^\n]*\bGAP=YES\b).*URI="[^"]+"/m.test(nativeAdPlaylist));
+            const recoverySegments = streamInfo.RecoverySegments || [];
+            const recoveryDurationMs = recoverySegments.reduce((duration, segment) =>
+                duration + (Number.parseFloat(segment.extinf.slice('#EXTINF:'.length)) || 0) * 1000, 0);
+            // Reuse cached media only while it could still bridge the break. If native
+            // playback is unavailable, keep offering the cache until its existing expiry.
+            if (recoverySegments.length > 0 && (!nativePlayable || Date.now() - streamInfo.RecoverySegmentsAt < recoveryDurationMs)) {
                 console.log('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
                 // Replace the ad media section instead of appending cached content after it.
                 // Otherwise each retained ad entry shifts the cached segment's sequence number.
@@ -1465,8 +1474,7 @@ twitch-videoad.js text/javascript
                     ...streamInfo.RecoverySegments.flatMap(segment => [segment.extinf, segment.url])
                 ].join('\n');
                 lines.splice(0, lines.length, ...recovery.split('\n'));
-            } else if (nativeAdPlaylist && (/^#EXTINF:[^\n]*\n(?:#(?!EXT-X-GAP\b)[^\n]*\n)*[^#\s]/m.test(nativeAdPlaylist)
-                || /^#EXT-X-PART:(?![^\n]*\bGAP=YES\b).*URI="[^"]+"/m.test(nativeAdPlaylist))) {
+            } else if (nativePlayable) {
                 streamInfo.NumStrippedAdSegments = previouslyStripped;
                 return serveNativeAd(streamInfo, nativeAdPlaylist);
             }
@@ -4668,7 +4676,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.63');
+        initializeTASControls('vaft', '68.5.64');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

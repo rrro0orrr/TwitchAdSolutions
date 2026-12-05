@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Stop replaying exhausted VAFT recovery segments during an ad break when native playback is available. Native playback can show ads while VAFT checks for a clean backup.
+
 - Keep a playable 360p VAFT backup through the ad break. A compatible 360p playlist can resume playback from a verified live tail after dropping its ad prefix.
 
 - Keep the native preroll playable when stripping leaves no live media or cached recovery segments. Native playback can show ads while VAFT periodically checks for a clean backup.
@@ -7,7 +9,7 @@
 - Bound Video Swap's playlist downloads through the response body and restore the original stream when variant URLs have query strings or no extension.
 - Keep VAFT's verified same-codec backup during enhanced-codec midroll recovery.
 - Apply the configured playback player type to Request objects and preserve it on Brave Fix retries in either load order.
-- Versions: VAFT 68.5.63 (148), Video Swap 1.103 (71), Brave Fix userscript 1.3.7 (11).
+- Versions: VAFT 68.5.64 (149), Video Swap 1.103 (71), Brave Fix userscript 1.3.7 (11).
 
 ## v68.5.60
 
