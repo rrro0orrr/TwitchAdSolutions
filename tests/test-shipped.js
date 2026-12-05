@@ -3194,6 +3194,19 @@ function streamInfoFieldCounts() {
 // fixture no longer depends on the in-page capture flag working. The property that matters is
 // that it reuses the SHIPPED worker functions: a second copy of the redaction rules is the one
 // thing it must never contain, because a capture exists to be pasted into a public issue.
+
+// fs.mkdtempSync fails with ENOENT when os.tmpdir() points at a path that does not exist -- which
+// happens on sandboxed runners whose TMP sits inside a per-process package tree the OS never
+// creates (three of the tool tests below died exactly this way on Windows, while every real
+// assertion in them passed). The scratch location is incidental to what those tests pin, so
+// materialise TMP when missing instead of failing; where TMP already exists this is one stat per
+// call and changes nothing.
+function scratchDir(prefix) {
+    const os = require('os'), fs = require('fs'), path = require('path');
+    if (!fs.existsSync(os.tmpdir())) fs.mkdirSync(os.tmpdir(), { recursive: true });
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
 function fixtureTool() {
     console.log('--- fixture tool: tools/fixture-from-polls.js ---');
     const tool = require('../tools/fixture-from-polls.js');
@@ -3277,7 +3290,7 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
     // A playlist served from a path without '.m3u8' must still be found. The master is the input
     // the in-page flag can never supply, so dropping it on a URL guess is the worst case.
     check('tool: a HAR playlist is found by media type, not only by URL', () => {
-        const os = require('os'), fs = require('fs'), path = require('path');
+        const fs = require('fs'), path = require('path');
         const har = { log: { entries: [
             { startedDateTime: '2026-12-02T10:00:00.000Z',
               request: { url: 'https://x/api/channel/hls/chan' },
@@ -3288,7 +3301,7 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
               response: { content: { mimeType: 'application/x-mpegURL',
                   text: '#EXTM3U\n#EXTINF:2.000,live\nhttps://x/s.ts\n' } } }
         ] } };
-        const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tas-mime-')), 'c.har');
+        const f = path.join(scratchDir('tas-mime-'), 'c.har');
         fs.writeFileSync(f, JSON.stringify(har));
         try {
             const out = tool.readHar(f);
@@ -3567,7 +3580,12 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
             { encoding: 'utf8', timeout: 15000 });
         const out = (r.stderr || '') + (r.stdout || '');
         assert.ok(!/is not defined|TypeError|SyntaxError/.test(out), 'the CLI died before connecting: ' + out.trim());
-        assert.ok(/ECONNREFUSED/.test(out), 'expected a refused connection, got: ' + out.trim());
+        // ECONNREFUSED is what nothing-listening on 127.0.0.1 yields; some sandbox network
+        // stacks answer loopback with EACCES instead (observed locally, where the test was
+        // otherwise fully green). Either errno means the CLI survived init and reached the
+        // network layer -- which is all this smoke test stands for. The match is anchored on
+        // node's 'ERR connect' prefix so an unrelated fs EACCES cannot pass it green.
+        assert.ok(/ERR connect E(CONNREFUSED|ACCES)/.test(out), 'expected a refused connection, got: ' + out.trim());
     });
 
     check('tool: preroll mode recognises a client-side ad request by host, as vaft does', () => {
@@ -3685,7 +3703,7 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
     });
 
     check('tool: a fixture bigger than the pipe buffer survives a pipeline', () => {
-        const os = require('os'), fs = require('fs'), path = require('path');
+        const fs = require('fs'), path = require('path');
         const cp = require('child_process');
         const entries = [];
         for (let i = 0; i < 40; i++) {
@@ -3693,13 +3711,20 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
                 request: { url: 'https://x/p.m3u8' },
                 response: { content: { text: fx.mediaPolls[i % fx.mediaPolls.length] } } });
         }
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tas-pipe-'));
+        const dir = scratchDir('tas-pipe-');
         const f = path.join(dir, 'c.har');
         fs.writeFileSync(f, JSON.stringify({ log: { entries: entries } }));
         try {
             const tp = path.join(__dirname, '..', 'tools', 'fixture-from-polls.js');
-            const out = cp.execSync('"' + process.execPath + '" "' + tp + '" --har "' + f + '" 2>/dev/null | cat',
+            // A POSIX shell spelled the consumer `| cat`, with /dev/null absorbing stderr -- but
+            // neither exists on Windows, and because mkdtempSync used to die first this pipeline
+            // was silently UNRUNNABLE there rather than failed (green is not tested unless it runs).
+            // spawnSync's captured stdout IS a real OS pipe in every platform: the same bytes,
+            // drained to completion, minus the two shell-isms that made CI-only.
+            const r = cp.spawnSync(process.execPath, [tp, '--har', f],
                 { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+            assert.strictEqual(r.status, 0, 'the tool died at exit: ' + (r.stderr || r.error || ''));
+            const out = r.stdout;
             assert.ok(out.length > 65536,
                 'this only bites above the 64KB pipe buffer; got ' + out.length);
             const parsed = JSON.parse(out);   // throws on a truncated write
@@ -3715,7 +3740,6 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
     });
 
     check('tool: a HAR gives real gaps, in time order, media playlists only', () => {
-        const os = require('os');
         const fs = require('fs');
         const path = require('path');
         const ad = (seq) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n'
@@ -3739,7 +3763,7 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
             { startedDateTime: '2026-12-02T10:00:02.000Z', request: { url: 'https://x/seg.ts' },
               response: { content: { text: 'not a playlist' } } }
         ] } };
-        const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tas-har-')), 'c.har');
+        const f = path.join(scratchDir('tas-har-'), 'c.har');
         fs.writeFileSync(f, JSON.stringify(har));
         try {
             const har2 = tool.readHar(f);
@@ -6778,6 +6802,64 @@ function realRotation() {
     });
 }
 
+// Ported from the backup-search resume fix — "resume VAFT backup rotation sooner after a timeout" —
+// whose target was the native-ad-serve retry path gated by NativeAdRetryAt/BackupRetryAt. Upstream
+// has since removed that whole path, so no runtime change survived as a port: what remained of the
+// change is its intent, which upstream now achieves with two replacements for it — a per-type
+// failure lockout (5s, down from 15s in TTV-AB/GosuDRM v8.0.0 — same "resume sooner" reasoning)
+// and an explicit all-ad hold whose expiry does a full re-search. The per-type gate was previously
+// unpinned: nothing here tested WHEN a locked-out type becomes eligible again, only that it fails
+// and caches. This section pins that boundary at exactly its expiry and asserts the stall gates
+// themselves stay removed, so an edit reintroducing them without a resume guard fails loudly
+// instead of shipping a 12s rotation stall like the one this fix was written for.
+function rotationResumeGuards() {
+    console.log('--- backup-search resume: lockouts expire exactly, stall gates stay out ---');
+    const braceBlock = (src, startText) => {
+        const at = src.indexOf(startText);
+        if (at === -1) { throw new Error('not found: ' + startText.slice(0, 60)); }
+        let depth = 0, seen = false;
+        for (let i = at; i < src.length; i++) {
+            if (src[i] === '{') { depth++; seen = true; }
+            else if (src[i] === '}') { depth--; if (seen && depth === 0) { return src.slice(at, i + 1); } }
+        }
+        throw new Error('unbalanced: ' + startText.slice(0, 60));
+    };
+    // `continue` cannot execute outside a loop, so the shipped gate is evaluated inside one probe
+    // iteration: not continuing marks __probed, and only falling past the loop (the continue)
+    // reports the type as locked.
+    const runLockoutGate = (fnSrc, failedAtMap, now) => {
+        const gate = braceBlock(fnSrc, 'if (failedAt &&');
+        return new Function('streamInfo', 'realPlayerType', '__now',
+            'let __probed = false;\n' +
+            'let failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);\n' +
+            'const Date = { now: () => __now };\n' +
+            'for (let __probe = 0; __probe < 1; __probe++) {\n' + gate + '\n__probed = true;\n}\nreturn __probed;'
+        )({ FailedBackupPlayerTypes: new Map(failedAtMap) }, 'site', now);
+    };
+    for (const file of VAFT) {
+        const fnSrc = extractFunction(file, 'processM3U8');
+        check(file + ': a type locked out moments ago is probed again the instant its lockout expires', () => {
+            // The old fix's whole point: rotation resumes at the short gate rather than after a
+            // long native-retry deadline. These boundaries pin exactly when, and fail if the
+            // window ever shifts without an update here.
+            assert.strictEqual(runLockoutGate(fnSrc, [['site', -4999]], 0), false, 'still locked 1ms before expiry');
+            assert.strictEqual(runLockoutGate(fnSrc, [['site', -5000]], 0), true, 'probed the instant it expires');
+            assert.strictEqual(runLockoutGate(fnSrc, [], 0), true, 'a never-failed type is always probed');
+        });
+        check(file + ': the retry stall gates that made rotation wait are not in these scripts', () => {
+            // This fix patched NativeAdRetryAt — a 12s native-ad-retry deadline that blocked backup
+            // re-search — and its BackupRetryAt companion. Upstream removed the entire serve-native
+            // path instead, so neither exists here. A future edit reintroducing either without a
+            // resume guard reproduces the stall this section was ported to pin out.
+            for (const name of ['NativeAdRetryAt', 'BackupRetryAt', 'serveNativeAd', 'retryingNativeAd']) {
+                assert.ok(!fnSrc.includes(name), file + ': processM3U8 contains ' + name +
+                    ' — if the native-retry path is returning, port its resume guard with it');
+                assert.ok(!read(file).includes(name), file + ': shipped script contains ' + name);
+            }
+        });
+    }
+}
+
 // The first complete 30s ad captured contiguously (2026-12-02). Synthetic inputs elsewhere in this
 // file must never borrow from it: it is a real user capture, committed only after redaction.
 function realComplete30() {
@@ -7865,6 +7947,7 @@ asyncChecks.then(() => {
     uboResourceParse();
     realWarn();
     realRotation();
+    rotationResumeGuards();
     realComplete30();
     realTwoAdPod();
     tailReferenceEnd();
