@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Resume VAFT’s clean-backup rotation after the normal search backoff when a native-fallback search runs out of time.
+
 - Use the VAFT worker timer to keep an active player recovery on schedule when a hidden tab throttles page timers.
 
 - Stop replaying exhausted VAFT recovery segments during an ad break when native playback is available. Native playback can show ads while VAFT checks for a clean backup.
@@ -11,7 +13,7 @@
 - Bound Video Swap's playlist downloads through the response body and restore the original stream when variant URLs have query strings or no extension.
 - Keep VAFT's verified same-codec backup during enhanced-codec midroll recovery.
 - Apply the configured playback player type to Request objects and preserve it on Brave Fix retries in either load order.
-- Versions: VAFT 68.5.65 (150), Video Swap 1.103 (71), Brave Fix userscript 1.3.7 (11).
+- Versions: VAFT 68.5.66 (151), Video Swap 1.103 (71), Brave Fix userscript 1.3.7 (11).
 
 ## v68.5.60
 

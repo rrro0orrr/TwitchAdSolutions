@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 150;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 151;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2203,6 +2203,9 @@ twitch-videoad.js text/javascript
             }
             if (retryingNativeAd) {
                 if (!backupM3u8 || !isCleanAdBackup(backupM3u8) || !streamInfo.IsShowingAd) {
+                    // A deadline can leave the remaining types untested. Resume the
+                    // rotation after the normal search backoff, while native playback continues.
+                    if (!backupM3u8 && Date.now() >= backupSearchDeadline) streamInfo.NativeAdRetryAt = streamInfo.BackupRetryAt;
                     return serveNativeAd(streamInfo, textStr);
                 }
                 streamInfo.NativeAdFallback = false;
@@ -4687,7 +4690,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.65');
+        initializeTASControls('vaft', '68.5.66');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

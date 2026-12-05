@@ -1847,12 +1847,16 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         assert.equal(await context.processM3U8(url, ad, realFetch), ad);
         assert.equal(stream.NativeAdFallback, true);
         messages.length = 0;
-        for (const type of ['autoplay', 'site']) {
-            now += 12001;
-            assert.equal(await context.processM3U8(url, ad, realFetch), ad);
-            assert.match(logs.at(-1), new RegExp('Probed: ' + type + '$'));
-        }
         now += 12001;
+        for (const type of ['autoplay', 'site']) {
+            assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+            assert.match(logs.at(-1), new RegExp('Probed: ' + type + '$'), 'resume the rotation on the short retry cooldown');
+            const probeCount = messages.filter(message => message.event === 'backup-attempt').length;
+            now += 2999;
+            assert.equal(await context.processM3U8(url, ad, realFetch), ad);
+            assert.equal(messages.filter(message => message.event === 'backup-attempt').length, probeCount);
+            now += 1;
+        }
         assert.equal(await context.processM3U8(url, ad, realFetch), backup);
         assert.equal(stream.ActiveBackupPlayerType, 'embed');
         assert.deepEqual(messages.filter(message => message.event === 'backup-attempt').map(message => message.playerType),
