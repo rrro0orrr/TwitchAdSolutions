@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 149;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 150;// Used to prevent conflicts with outdated versions of the scripts
     const TAS_INSTALL_METHOD = 'uBlock Origin';
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2844,18 +2844,27 @@ twitch-videoad.js text/javascript
         try {
             const seconds = parseFloat(localStorage.getItem('twitchAdSolutions_backgroundFreezeSeconds'));
             if (Number.isFinite(seconds)) {
-                if (seconds <= 0) { console.log('[AD DEBUG] Background freeze watchdog disabled via localStorage'); return; }
-                backgroundFreezeState.thresholdMs = Math.max(5, seconds) * 1000;
+                backgroundFreezeState.thresholdMs = seconds <= 0 ? 0 : Math.max(5, seconds) * 1000;
+                if (seconds <= 0) console.log('[AD DEBUG] Background freeze watchdog disabled via localStorage');
             }
         } catch {}
+        const tick = () => {
+            // A hidden page may delay its own recovery timer for a minute.
+            if (isDocumentHidden()) {
+                const recovery = doTwitchPlayerTask.recovery;
+                if (recovery) recovery.poll();
+                else if (playerBufferState.recoveryFailedAt) monitorPlayerBuffering();
+            }
+            if (backgroundFreezeState.thresholdMs > 0) checkBackgroundFreeze();
+        };
         try {
             const url = URL.createObjectURL(new Blob(['setInterval(function(){postMessage(0)},2000)'], { type: 'text/javascript' }));
             const ticker = new (unhookedWorker || window.Worker)(url);
             URL.revokeObjectURL(url);
-            ticker.onmessage = checkBackgroundFreeze;
-            ticker.onerror = () => { try { ticker.terminate(); } catch {} setInterval(checkBackgroundFreeze, 2000); };
+            ticker.onmessage = tick;
+            ticker.onerror = () => { try { ticker.terminate(); } catch {} setInterval(tick, 2000); };
         } catch {
-            setInterval(checkBackgroundFreeze, 2000);
+            setInterval(tick, 2000);
         }
     }
     function isDocumentHidden() {
@@ -3917,6 +3926,7 @@ twitch-videoad.js text/javascript
                 }
             };
             const poll = () => {
+                clearTimeout(pollTimer);
                 if (!isCurrent() || document.pictureInPictureElement) { finish(false); return; }
                 // Once the worker reports an ad break, let ad-break recovery own playback.
                 // A background-freeze reload can otherwise keep replacing the player during the break.
@@ -4029,6 +4039,7 @@ twitch-videoad.js text/javascript
                     setTimeout(restoreMute, 5500);
                 }
             };
+            request.poll = poll;
             reload();
             setTimeout(() => {
                 if (!isCurrent()) return;
@@ -4676,7 +4687,7 @@ twitch-videoad.js text/javascript
         window.twitchAdSolutionsTools = { openSettings: show, diagnostics: getTASDiagnostics };
     }
     function onContentLoaded() {
-        initializeTASControls('vaft', '68.5.64');
+        initializeTASControls('vaft', '68.5.65');
         if (document.getElementById('seventv-extension')) {
             console.log('[AD DEBUG] Warning: 7TV extension detected — may cause black screen or buffering issues. If you experience problems, try disabling 7TV.');
         }

@@ -56,9 +56,9 @@ function recoveryHarness(file) {
     context.getPlayerAndState = () => current;
     context.postTwitchWorkerMessage = () => {};
     context.startDriftCorrection = () => {};
-    function advance(ms) {
+    function advance(ms, runTimers = true) {
         const until = now + ms;
-        while (true) {
+        while (runTimers) {
             const next = [...timers].filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
             if (!next) break;
             now = next[1].at;
@@ -431,6 +431,30 @@ for (const file of files) {
             assert.equal(h.reloads.length, settled, 'replacement re-armed an exhausted recovery');
         });
     }
+
+    test('synthetic resilience: ' + file + ' keeps active recovery on time when page timers are throttled', async () => {
+        const h = monitorHarness(file);
+        h.context.document.hidden = true;
+        h.context.playerBufferState.inAdBreak = true;
+        let ticker;
+        h.context.backgroundFreezeState = { thresholdMs: 15000 };
+        h.context.unhookedWorker = class { constructor() { ticker = this; } };
+        h.context.startBackgroundFreezeWatchdog();
+        const recovery = h.context.doTwitchPlayerTask(false, true, 'early');
+        for (let tick = 1; tick <= 6; tick++) {
+            h.advance(2000, false);
+            ticker.onmessage();
+            assert.equal(h.reloads.length, tick >= 3 ? 2 : 1, 'worker ticks keep the six-second retry deadline');
+        }
+        assert.equal(h.context.doTwitchPlayerTask.recovery, null);
+        assert.equal(await recovery, false);
+        for (let tick = 1; tick <= 5; tick++) {
+            h.advance(2000, false);
+            ticker.onmessage();
+            assert.equal(h.reloads.length, tick === 5 ? 3 : 2, 'worker ticks keep the ten-second fresh-session retry deadline');
+        }
+        h.context.doTwitchPlayerTask.recovery.cancel();
+    });
 
     test('synthetic resilience: ' + file + ' exports observed recovery outcomes and safe playback state', async () => {
         const h = recoveryHarness(file);
