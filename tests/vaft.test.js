@@ -1718,6 +1718,16 @@ for (const file of [...files, 'vaft/vaft-violentmonkey.user.js']) {
         }
         assert.equal(stream.IsShowingAd, false);
         assert.ok(messages.some(message => message.key === 'ReloadPlayer' && message.kind === 'early'));
+
+        // A markerless ad-only autoplay poll must leave the clean site backup eligible.
+        registerStream(context, {
+            IsShowingAd: true,
+            ActiveBackupPlayerType: 'autoplay',
+            LastCommittedBackupPlayerType: 'autoplay'
+        });
+        autoplay = clean.replace(',live', ',ad').replace('/live.ts', '/autoplay-ad.ts');
+        assert.equal(await context.processM3U8(url, ad, realFetch), site,
+            'use the clean site backup when autoplay loses its live media');
     });
 
     test('synthetic resilience: ' + file + ' re-probes native fallback only after cooldown and accepts only live media', async () => {

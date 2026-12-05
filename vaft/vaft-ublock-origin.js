@@ -1992,7 +1992,8 @@ twitch-videoad.js text/javascript
             // skipped the pinned one. Stay on the type this break already committed (warm cache, no
             // source change); otherwise the head of the order built above is used.
             // Keep a playable autoplay backup for the rest of the break.
-            if (isDoingMinimalRequests || (!retryingNativeAd && streamInfo.ActiveBackupPlayerType === 'autoplay')) {
+            const prioritizeAutoplay = SimulatedAdsDepth === 0 && !retryingNativeAd && streamInfo.ActiveBackupPlayerType === 'autoplay';
+            if (isDoingMinimalRequests || prioritizeAutoplay) {
                 const committedIndex = streamInfo.LastCommittedBackupPlayerType ? playerTypesToTry.indexOf(streamInfo.LastCommittedBackupPlayerType) : -1;
                 if (committedIndex > 0) {
                     playerTypesToTry.splice(committedIndex, 1);
@@ -2103,7 +2104,7 @@ twitch-videoad.js text/javascript
                                     }
                                     // While the player is polling an enhanced variant, only splice
                                     // verified live media in the same codec family.
-                                    if (requireCleanBackup && (!isCleanAdBackup(m3u8Text)
+                                    if ((requireCleanBackup || (prioritizeAutoplay && realPlayerType === 'autoplay')) && (!isCleanAdBackup(m3u8Text)
                                         || (hasEnhancedSwap && videoCodecFamily(backupAttributes.CODECS) !== currentCodecFamily))) {
                                         streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
                                         if (isFreshM3u8) break;
