@@ -223,6 +223,7 @@
             EarlyReloadCount: 0,
             EarlyReloadAtPoll: 0,
             EarlyReloadTriggered: false,
+            EarlyReloadSentAt: 0,
             EarlyReloadAwaitingResult: false,
             EscapeHatchFired: false,
             LastBreakUsedEscapeHatch: false,// FastAutoplayFirstTry signal — set when break commits autoplay via PreferLowQualityBackup escape hatch. Reset when Source-tier wins.
@@ -631,6 +632,7 @@
                         // Track backup stream switches (start and end of ad break)
                         if (e.data.hasAds !== !!playerBufferState.inAdBreak) {
                             playerBufferState.lastBackupSwitchAt = Date.now();
+                            if (e.data.hasAds) { playerBufferState.inAdNudges = 0; }
                             // Reset position tracking on ad-end so the stream switch gap isn't detected as a jump
                             if (!e.data.hasAds) {
                                 playerBufferState.position = 0;
@@ -660,12 +662,20 @@
                             // A reload inside the window resets the playhead, so the difference would measure the reload, not the release.
                             if (playerBufferState.lastReloadAt !== reloadAt0) { console.log('[AD DEBUG] Early release outcome (' + e.data.source + '): not measured — the player reloaded within 3s (now ' + v.currentTime.toFixed(1) + 's, readyState ' + v.readyState + ', paused ' + v.paused + ')'); return; }
                             console.log('[AD DEBUG] Early release outcome (' + e.data.source + '): playhead ' + (Number.isFinite(t0) && v === ev ? 'advanced ' + (v.currentTime - t0).toFixed(1) + 's in 3s' : 'on a new element, now ' + v.currentTime.toFixed(1) + 's') + ', readyState ' + v.readyState + ', paused ' + v.paused);
+                            if (!DisableInAdGapSeek && !playerBufferState.userPauseIntent && v === ev && v.currentTime - t0 < 0.5) {
+                                const seek = seekPastBufferGap(v) || nudgeStuckDecoder(v);
+                                if (seek) { console.log('[AD DEBUG] Early release ' + seek.how + ' seek to ' + seek.to.toFixed(1) + 's'); }
+                            }
                         }, 3000);// before the end-of-break reload, ~3 polls after the first release
                     } else if (e.data.key == 'EarlyReleaseReloadSkipped') {
-                        // Testing: the worker skipped the end-of-break reload after a release. Keep that only
+                        // The worker skipped the end-of-break reload after a release. Keep that only
                         // while playback is moving; otherwise reload after all, as the worker would have.
                         const ev = getPlayerVideoElement();
                         const t0 = ev ? ev.currentTime : NaN;
+                        const readFrames = (el) => {
+                            try { return Number(el?.getVideoPlaybackQuality?.()?.totalVideoFrames); } catch { return NaN; }
+                        };
+                        const f0 = isDocumentHidden() ? NaN : readFrames(ev);
                         const reloadAt0 = playerBufferState.lastReloadAt;
                         setTimeout(() => {
                             if (playerBufferState.lastReloadAt !== reloadAt0) { console.log('[AD DEBUG] Skipped-reload check: the player was reloaded by something else meanwhile'); return; }
@@ -683,16 +693,40 @@
                                 }
                             } catch {}
                             const resumed = v && !v.paused && v.readyState >= 3 && advanced >= 2;
-                            if (resumed && behindLive > 7) {
+                            // A hidden tab may stop decoding while audio and the playhead advance.
+                            const frames = v === ev && !isDocumentHidden() ? readFrames(v) - f0 : NaN;
+                            const frozenVideo = resumed && frames >= 0 && frames < 5;
+                            if (resumed && !frozenVideo && behindLive > 7) {
                                 console.log('[AD DEBUG] Skipped-reload check: playback resumed but ' + behindLive.toFixed(1) + 's behind live — reloading after all to reset latency (' + desc + ')' + fromBackup);
                                 doTwitchPlayerTask(false, true, 'early');
-                            } else if (resumed) {
+                            } else if (resumed && !frozenVideo) {
+                                playerBufferState.reloadSkippedAt = Date.now();
                                 console.log('[AD DEBUG] Skipped-reload check: playback resumed without it — playhead advanced ' + advanced.toFixed(1) + 's in 4s, ' + desc + (Number.isFinite(behindLive) ? ', ' + behindLive.toFixed(1) + 's behind live' : '') + fromBackup);
                             } else if (v && v.paused && playerBufferState.userPauseIntent) {
                                 console.log('[AD DEBUG] Skipped-reload check: paused by the user, leaving it (' + desc + ')');
                             } else if (e.data.allBackupsAdLaden) {
                                 console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + desc + ')' + fromBackup + ' — fallback ended on an ad-laden backup, reload skipped');
+                            } else if (frozenVideo) {
+                                console.log('[AD DEBUG] Skipped-reload check: audio advancing but video frozen — reloading after all');
+                                doTwitchPlayerTask(false, true, 'early', true);
                             } else {
+                                const seek = !DisableInAdGapSeek && (seekPastBufferGap(v) || nudgeStuckDecoder(v));
+                                if (seek) {
+                                    console.log('[AD DEBUG] Post-release ' + seek.how + ' seek to ' + seek.to.toFixed(1) + 's; checking playback before reloading');
+                                    const framesAtSeek = isDocumentHidden() ? NaN : readFrames(v);
+                                    setTimeout(() => {
+                                        if (playerBufferState.lastReloadAt !== reloadAt0 || playerBufferState.inAdBreak || playerBufferState.userPauseIntent || getPlayerVideoElement() !== v || v.ended) { return; }
+                                        const moving = !v.paused && v.readyState >= 3 && v.currentTime - seek.to >= 1;
+                                        const framesAfterSeek = isDocumentHidden() ? NaN : readFrames(v) - framesAtSeek;
+                                        const stillFrozen = moving && framesAfterSeek >= 0 && framesAfterSeek < 3;
+                                        if (!moving || stillFrozen) {
+                                            console.log('[AD DEBUG] Post-release seek did not restore playback — reloading after all');
+                                            if (stillFrozen) { doTwitchPlayerTask(false, true, 'early', true); }
+                                            else { doTwitchPlayerTask(false, true, 'early'); }
+                                        }
+                                    }, 3000);
+                                    return;
+                                }
                                 console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + (Number.isFinite(advanced) ? 'advanced ' + advanced.toFixed(1) + 's in 4s, ' : '') + desc + ')' + fromBackup + ' — reloading after all');
                                 doTwitchPlayerTask(false, true, 'early');
                             }
@@ -2143,6 +2177,7 @@
                 streamInfo.EarlyReloadTriggered = false;
                 streamInfo.EarlyReloadCount = 0;
                 streamInfo.EarlyReloadAtPoll = 0;
+                streamInfo.EarlyReloadSentAt = 0;
                 streamInfo.SawCSAIFastPath = false;
                 streamInfo.LastCommittedBackupPlayerType = null;
                 streamInfo.AllBackupsAdLadenAt = 0;
@@ -2338,12 +2373,17 @@
                 const stickyRecoveryThin = (streamInfo.RecoverySegments?.length || 0) < 3;
                 const stickyMaxEarlyReloads = stickyRecoveryThin ? Math.max(2, streamInfo.PodLength || 1) : Math.max(1, streamInfo.PodLength || 1);
                 const stickyEffectiveThreshold = stickyRecoveryThin ? 1 : EarlyReloadPollThreshold;
-                if (EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= stickyEffectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < stickyMaxEarlyReloads) {
+                // Leave a recent player replacement time to settle. Our own early retry keeps its existing cadence.
+                const sinceEarlyReload = streamInfo.LastPlayerReload - streamInfo.EarlyReloadSentAt;
+                const ownEarlyReload = streamInfo.EarlyReloadSentAt > 0 && sinceEarlyReload >= 0 && sinceEarlyReload < 5000;
+                const stickyReloadSettling = streamInfo.LastPlayerReload > 0 && Date.now() - streamInfo.LastPlayerReload < 3000 && !ownEarlyReload;
+                if (EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= stickyEffectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < stickyMaxEarlyReloads && !stickyReloadSettling) {
                     streamInfo.EarlyReloadTriggered = true;
                     streamInfo.EarlyReloadAwaitingResult = true;
                     streamInfo.EarlyReloadCount = (streamInfo.EarlyReloadCount || 0) + 1;
                     streamInfo.EarlyReloadAtPoll = streamInfo.TotalAllStrippedPolls || streamInfo.ConsecutiveAllStrippedPolls;
                     const stickyReason = stickyRecoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
+                    streamInfo.EarlyReloadSentAt = Date.now();
                     console.log('[AD DEBUG] Early reload triggered (sticky path) — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + stickyReason + ' [' + streamInfo.EarlyReloadCount + '/' + stickyMaxEarlyReloads + ']');
                     postMessage({ key: 'ReloadPlayer', kind: 'early' });
                 }
@@ -2816,12 +2856,17 @@
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
                 console.log('[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding the backup instead');
             }
-            if (!allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads) {
+            // Leave a recent player replacement time to settle. Our own early retry keeps its existing cadence.
+            const sinceEarlyReload = streamInfo.LastPlayerReload - streamInfo.EarlyReloadSentAt;
+            const ownEarlyReload = streamInfo.EarlyReloadSentAt > 0 && sinceEarlyReload >= 0 && sinceEarlyReload < 5000;
+            const reloadSettling = streamInfo.LastPlayerReload > 0 && Date.now() - streamInfo.LastPlayerReload < 3000 && !ownEarlyReload;
+            if (!allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads && !reloadSettling) {
                 streamInfo.EarlyReloadTriggered = true;
                 streamInfo.EarlyReloadAwaitingResult = true;
                 streamInfo.EarlyReloadCount = (streamInfo.EarlyReloadCount || 0) + 1;
                 streamInfo.EarlyReloadAtPoll = streamInfo.TotalAllStrippedPolls || streamInfo.ConsecutiveAllStrippedPolls;
                 const reason = recoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
+                streamInfo.EarlyReloadSentAt = Date.now();
                 console.log('[AD DEBUG] Early reload triggered — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + reason + ' [' + streamInfo.EarlyReloadCount + '/' + maxEarlyReloads + ']');
                 postMessage({ key: 'ReloadPlayer', kind: 'early' });
             }
@@ -3272,6 +3317,8 @@
         ivsCrashTimes: [],// IVS WASM crash timestamps, 60s rolling window — survives reloads, unlike the per-worker `crashed` flag
         gapJumpLastPosition: -1,// Playhead at the previous tick; -1 is the post-seek reset sentinel
         gapJumpStuckTicks: 0,// Consecutive ticks with no playhead advance, for the in-ad gap seek
+        inAdNudges: 0,
+        reloadSkippedAt: 0,
 
         lastWorkerPollAt: 0,// Last UpdateAdBlockBanner from the worker — posted on every m3u8 poll, so it doubles as a 'playlists are still arriving' signal for isOfflineNow()
         hasStreamStarted: false,
@@ -3585,6 +3632,16 @@
                         }
                     }
                 }
+                if ((playerBufferState.gapJumpStuckTicks || 0) >= 3 && !playerBufferState.allBackupsAdLaden
+                    && !playerBufferState.userPauseIntent && playerBufferState.inAdNudges < 2) {
+                    const nudge = nudgeStuckDecoder(v);
+                    if (nudge) {
+                        playerBufferState.inAdNudges++;
+                        playerBufferState.gapJumpStuckTicks = 0;
+                        playerBufferState.gapJumpLastPosition = -1;
+                        console.log('[AD DEBUG] In-ad decoder nudge to ' + nudge.to.toFixed(1) + 's');
+                    }
+                }
             } catch {}
         }
         // In-ad frozen-playhead reload escalation (readyState-independent backstop). The gap-seek above only
@@ -3738,13 +3795,13 @@
                                     } else if (playerBufferState.wedgeEvidence >= 6) {
                                         playerBufferState.wedgeEvidence = 0;
                                         playerBufferState.wedgeActions = (playerBufferState.wedgeActions || 0) + 1;
-                                        const wedgeReload = playerBufferState.wedgeActions >= 2;// nudge first, reload if it recurs
+                                        const wedgeReload = playerBufferState.wedgeActions >= 2 || (Date.now() - playerBufferState.reloadSkippedAt) < 60000;
                                         const recentReload = playerBufferState.lastReloadAt && (Date.now() - playerBufferState.lastReloadAt) < 15000;
                                         console.log('[AD DEBUG] Post-break video wedge — playhead advancing at ' + t.toFixed(1) + 's but only ' + Math.max(0, framesDelta) + ' decoded frame(s) over ' + (t - prevT).toFixed(1) + 's (audio-alive/video-frozen after break) — ' + (wedgeReload ? 'hard reload' : 'pause/play nudge') + '');
                                         if (wedgeReload) {
                                             playerBufferState.wedgeEvalsRemaining = 0;
                                             if (!recentReload) {
-                                                doTwitchPlayerTask(false, true, 'early');
+                                                doTwitchPlayerTask(false, true, 'early', true);
                                             } else {
                                                 console.log('[AD DEBUG] Post-break wedge reload SUPPRESSED — a reload fired <15s ago; relying on it');
                                             }
@@ -3816,13 +3873,15 @@
         } else if (!isActivelyStrippingAds && playerBufferState.adStallStartAt) {
             playerBufferState.adStallStartAt = 0;
         }
-        const isLive = playerForMonitoringBuffering?.state?.props?.content?.type === 'live';
-        if (playerBufferState.isLive && !isLive) {
-            updateAdblockBanner({
-                hasAds: false
-            });
+        // The player can be unreadable during a reload. Keep its last known live state in that case.
+        const contentType = playerForMonitoringBuffering?.state?.props?.content?.type;
+        if (contentType) {
+            const wasLive = playerBufferState.isLive;
+            playerBufferState.isLive = contentType === 'live';
+            if (wasLive && !playerBufferState.isLive) {
+                updateAdblockBanner({ hasAds: false });
+            }
         }
-        playerBufferState.isLive = isLive;
         // Force immediate tick when tab becomes visible so stalls are caught fast on return
         if (typeof document !== 'undefined' && !monitorPlayerBuffering.visibilityHooked) {
             monitorPlayerBuffering.visibilityHooked = true;
@@ -4216,7 +4275,7 @@
         try { return localStorage.getItem('twitchAdSolutions_iosSoftReload') !== 'false'; } catch { return true; }
     })();
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
-    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {
+    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload) {
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {
             return;
@@ -4268,7 +4327,8 @@
             playerBufferState.weJustPaused = Date.now();
             return;
         }
-        if (isReload) {
+        // The frame checks can prove the picture is frozen even when audio keeps the player looking healthy.
+        if (isReload && !forceReload) {
             // Skip reload if the player is already healthy — avoids disrupting smooth playback.
             // But if we're way behind live edge (e.g. after a long ad break), proceed with reload to reset latency.
             const video = player.getHTMLVideoElement?.();
@@ -4738,6 +4798,36 @@
             try { return isDocumentHidden.read(); } catch {}
         }
         return typeof document !== 'undefined' && !!document.hidden;
+    }
+    // Seek past a buffer gap after release, or restart decoding from buffered data.
+    function seekPastBufferGap(video) {
+        try {
+            if (!video || video.paused || video.ended || !((video.readyState ?? 4) < 3) || !video.buffered) { return null; }
+            const ct = video.currentTime;
+            for (let i = 0; i < video.buffered.length; i++) {
+                const start = video.buffered.start(i);
+                if (start > ct + 0.25) {
+                    const to = start + 0.05;
+                    video.currentTime = to;
+                    return { from: ct, to, skipped: to - ct, how: 'gap' };
+                }
+            }
+        } catch {}
+        return null;
+    }
+    function nudgeStuckDecoder(video) {
+        try {
+            if (!video || video.paused || video.ended || !((video.readyState ?? 4) < 3) || !video.buffered) { return null; }
+            const ct = video.currentTime;
+            for (let i = 0; i < video.buffered.length; i++) {
+                if (video.buffered.start(i) <= ct + 0.25 && video.buffered.end(i) - ct >= 4) {
+                    const to = ct + 2;
+                    video.currentTime = to;
+                    return { from: ct, to, skipped: 2, how: 'nudge' };
+                }
+            }
+        } catch {}
+        return null;
     }
     // Set up visibility overrides and localStorage hooks to preserve player state across reloads
     function onContentLoaded() {

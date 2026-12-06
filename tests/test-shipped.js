@@ -5277,6 +5277,23 @@ function bannerWriteGuard() {
         return page;
     };
     const ad = { hasAds: true, isMidroll: true, isStrippingAdSegments: false, activeBackupPlayerType: 'embed' };
+    for (const file of VAFT) {
+        check(file + ': missing player metadata preserves the live banner state', () => {
+            const monitor = extractFunction(file, 'monitorPlayerBuffering');
+            const start = monitor.indexOf('const contentType = playerForMonitoringBuffering?.state?.props?.content?.type;');
+            const end = monitor.indexOf('// Force immediate tick when tab becomes visible', start);
+            assert.ok(start >= 0 && end > start);
+            const update = new Function('playerForMonitoringBuffering', 'playerBufferState', 'updateAdblockBanner', monitor.slice(start, end));
+            const state = { isLive: true };
+            const updates = [];
+            update(null, state, (data) => updates.push(data));
+            assert.strictEqual(state.isLive, true);
+            assert.deepStrictEqual(updates, []);
+            update({ state: { props: { content: { type: 'vod' } } } }, state, (data) => updates.push(data));
+            assert.strictEqual(state.isLive, false);
+            assert.deepStrictEqual(updates, [{ hasAds: false }]);
+        });
+    }
     for (const file of VAFT.concat(VSN)) {
         check(file + ': repeated identical updates write the banner text once', () => {
             const page = run(file, [ad, ad, ad, ad]);
@@ -5458,21 +5475,37 @@ function lastResortHold() {
             assert.ok(embedHeld.logs.some((l) => /Fast-autoplay first-try/.test(l)), embedHeld.logs.join(' | '));
             assert.strictEqual(embedHeld.list[0], 'autoplay');
         });
-        const earlyReload = (allAdAt, calls) => {
+        const earlyReload = (allAdAt, calls, options = {}) => {
             const src = fnSrc(file);
-            const from = src.indexOf('            const recoveryThin = (streamInfo.RecoverySegments?.length || 0) < 3;');
-            const block = src.slice(from, src.indexOf('if (!allBackupsAdLaden && EarlyReloadPollThreshold', from)) + braceBlock(src.slice(from), 'if (!allBackupsAdLaden && EarlyReloadPollThreshold');
+            const decl = options.sticky ? 'const stickyRecoveryThin =' : 'const recoveryThin =';
+            const condition = options.sticky ? 'if (EarlyReloadPollThreshold' : 'if (!allBackupsAdLaden && EarlyReloadPollThreshold';
+            const from = src.indexOf(decl);
+            const tail = src.slice(from);
+            const block = tail.slice(0, tail.indexOf(condition)) + braceBlock(tail, condition);
             const logs = [], posted = [];
             const si = { AllBackupsAdLadenAt: allAdAt, RecoverySegments: [], ConsecutiveAllStrippedPolls: 1, PodLength: 2,
-                EarlyReloadTriggered: false, EarlyReloadCount: 0, LoggedEarlyReloadSkipThisBreak: false };
-            const f = new Function('streamInfo', 'EarlyReloadPollThreshold', 'postMessage', 'console', block);
-            for (let i = 0; i < calls; i++) { f(si, 3, (m) => posted.push(m), { log: (m) => logs.push(String(m)) }); }
-            return { logs, posted };
+                EarlyReloadTriggered: false, EarlyReloadCount: 0, LoggedEarlyReloadSkipThisBreak: false,
+                LastPlayerReload: options.lastReload ?? 0, EarlyReloadSentAt: options.ownReload ?? 0 };
+            const clock = { now: () => options.now ?? Date.now() };
+            const run = new Function('streamInfo', 'EarlyReloadPollThreshold', 'postMessage', 'console', 'Date', block);
+            for (let i = 0; i < calls; i++) { run(si, 3, (m) => posted.push(m), { log: (m) => logs.push(String(m)) }, clock); }
+            return { logs, posted, sentAt: si.EarlyReloadSentAt };
         };
         check(file + ': no early reload while every backup type had ads, logged once', () => {
             const r = earlyReload(Date.now(), 3);
             assert.deepStrictEqual(r.posted, []);
             assert.strictEqual(r.logs.filter((l) => /Early reload skipped/.test(l)).length, 1, r.logs.join(' | '));
+        });
+        check(file + ': both early reload paths let a codec reload settle and exempt their own retry', () => {
+            for (const sticky of [false, true]) {
+                const settings = { sticky, lastReload: 10000 };
+                assert.deepStrictEqual(earlyReload(0, 1, { ...settings, now: 12999 }).posted, []);
+                const message = [{ key: 'ReloadPlayer', kind: 'early' }];
+                assert.deepStrictEqual(earlyReload(0, 1, { ...settings, now: 13000 }).posted, message);
+                const own = earlyReload(0, 1, { ...settings, now: 11000, ownReload: 9000 });
+                assert.deepStrictEqual(own.posted, message);
+                assert.strictEqual(own.sentAt, 11000);
+            }
         });
         check(file + ': otherwise the thin-cache early reload still fires', () => {
             const r = earlyReload(0, 1);
@@ -5549,8 +5582,8 @@ function adLadenStallReload() {
             const state = { lastReloadAt: 5 };
             const logs = [];
             let timer = null;
-            new Function('e', 'getPlayerVideoElement', 'playerBufferState', 'setTimeout', 'console', block)(
-                { data: { key: 'EarlyAdRelease', source: 'main' } }, () => v, state, (fn) => { timer = fn; }, { log: (m) => logs.push(m) });
+            new Function('e', 'getPlayerVideoElement', 'playerBufferState', 'setTimeout', 'console', 'DisableInAdGapSeek', block)(
+                { data: { key: 'EarlyAdRelease', source: 'main' } }, () => v, state, (fn) => { timer = fn; }, { log: (m) => logs.push(m) }, true);
             v.currentTime = reloadInWindow ? 87 : 103;
             if (reloadInWindow) { state.lastReloadAt = 6; }
             timer();
@@ -5795,16 +5828,33 @@ function earlyReleaseExperiments() {
         // The main-thread check, run as shipped.
         const check4s = (o) => {
             const block = braceFrom(read(file), "if (e.data.key == 'EarlyReleaseReloadSkipped') {");
-            const v = { currentTime: 100, readyState: 4, paused: false, videoHeight: 1080, seekable: { length: 1, end: () => v.currentTime + (o.behind === undefined ? 3 : o.behind) } };
+            const seekHelpers = ['seekPastBufferGap', 'nudgeStuckDecoder'].map((name) => extractFunction(file, name)).join('\n');
+            const v = { currentTime: 100, readyState: 4, paused: false, videoHeight: 1080,
+                seekable: { length: 1, end: () => v.currentTime + (o.behind ?? 3) } };
             const state = { lastReloadAt: 5, userPauseIntent: !!o.userPause };
-            const logs = [], reloads = [];
-            let timer = null, delay = 0;
-            new Function('e', 'getPlayerVideoElement', 'playerBufferState', 'setTimeout', 'console', 'doTwitchPlayerTask', block)(
-                { data: { key: 'EarlyReleaseReloadSkipped', backup: 'autoplay', allBackupsAdLaden: !!o.allBackupsAdLaden } }, () => v, state, (fn, ms) => { timer = fn; delay = ms; }, { log: (m) => logs.push(m) }, (...a) => reloads.push(a));
+            const logs = [], reloads = [], timers = [];
+            let frames = o.frames, hidden = !!o.hiddenInitially;
+            if (frames !== undefined) { v.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames }); }
+            new Function('e', 'getPlayerVideoElement', 'playerBufferState', 'setTimeout', 'console',
+                'doTwitchPlayerTask', 'isDocumentHidden', 'DisableInAdGapSeek', seekHelpers + '\n' + block)(
+                { data: { key: 'EarlyReleaseReloadSkipped', backup: 'autoplay', allBackupsAdLaden: !!o.allBackupsAdLaden } },
+                () => v, state, (fn, ms) => timers.push({ fn, ms }), { log: (m) => logs.push(m) },
+                (...args) => reloads.push(args), () => hidden, !!o.disableGapSeek);
             Object.assign(v, o.after || {});
+            hidden = !!o.hiddenAtCheck;
+            frames += o.newFrames ?? 0;
             if (o.otherReload) { state.lastReloadAt = 6; }
-            timer();
-            return { logs: logs.join('\n'), reloads, delay };
+            const { fn, ms: delay } = timers.shift();
+            fn();
+            const seekTime = v.currentTime;
+            if (timers.length) {
+                const retry = timers.shift();
+                assert.strictEqual(retry.ms, 3000);
+                Object.assign(v, o.afterSeek || {});
+                state.userPauseIntent = !!o.pauseDuringSeek;
+                retry.fn();
+            }
+            return { logs: logs.join('\n'), reloads, delay, seekTime };
         };
         check(file + ': playback moving 4s later keeps the skip, and logs the height', () => {
             const r = check4s({ after: { currentTime: 104 } });
@@ -5830,6 +5880,27 @@ function earlyReleaseExperiments() {
                 assert.deepStrictEqual(r.reloads, [[false, true, 'early']], JSON.stringify(after));
                 assert.ok(r.logs.includes('reloading after all'));
             }
+        });
+        check(file + ': an advancing audio clock can hide frozen video, but not count hidden-tab frames', () => {
+            const frozen = { frames: 120, after: { currentTime: 104 } };
+            assert.deepStrictEqual(check4s(frozen).reloads, [[false, true, 'early', true]]);
+            for (const options of [{ hiddenInitially: true }, { hiddenAtCheck: true }, { newFrames: 5 }, { allBackupsAdLaden: true }]) {
+                assert.deepStrictEqual(check4s({ ...frozen, ...options }).reloads, []);
+            }
+        });
+        check(file + ': a buffer gap or stuck decoder is given a seek before a reload', () => {
+            const withRanges = (ranges) => ({ after: { readyState: 1,
+                buffered: { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] } } });
+            const gap = withRanges([[104, 115]]);
+            const recovered = check4s({ ...gap, afterSeek: { readyState: 4, currentTime: 106 } });
+            assert.strictEqual(recovered.seekTime, 104.05);
+            assert.deepStrictEqual(recovered.reloads, []);
+            assert.deepStrictEqual(check4s(gap).reloads, [[false, true, 'early']]);
+            assert.deepStrictEqual(check4s({ ...gap, pauseDuringSeek: true }).reloads, []);
+            const nudge = check4s(withRanges([[90, 108]]));
+            assert.strictEqual(nudge.seekTime, 102);
+            assert.deepStrictEqual(nudge.reloads, [[false, true, 'early']]);
+            assert.strictEqual(check4s({ ...gap, disableGapSeek: true }).seekTime, 100);
         });
         check(file + ': a stalled player keeps the skip when that break ended on an ad-laden backup', () => {
             const r = check4s({ allBackupsAdLaden: true, after: { currentTime: 100.5 } });
