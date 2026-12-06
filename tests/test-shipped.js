@@ -1254,7 +1254,12 @@ async function vsnBackupSearchEndToEnd() {
             assert.ok(!A.err, A.err && A.err.message);
             assert.ok(A.res && A.res.Resolution === '1280x720', 'the primary 720p variant was not registered');
             assert.deepStrictEqual(A.ev.tokens, ['popout'], 'tokens requested: ' + A.ev.tokens.join(','));
-            assert.ok(A.outs[0].includes('https://popout.backup.example/v1/playlist/') && A.outs[0].includes('seg-popout.ts'),
+            const segments = A.outs[0].split(/\r?\n/).filter((line) => line && !line.startsWith('#'));
+            assert.ok(segments.some((line) => {
+                const url = new URL(line);
+                return url.origin === 'https://popout.backup.example'
+                    && url.pathname.startsWith('/v1/playlist/') && url.pathname.split('/').at(-1) === 'seg-popout.ts';
+            }),
                 'served ' + JSON.stringify(A.outs[0].slice(0, 120)));
             assert.ok(!A.outs[0].includes('twitch-stitched-ad'), 'served an ad-laden playlist');
             assert.ok(A.ev.fetched.some((u) => u.startsWith('https://usher.ttvnw.net/api/channel/hls/warn.m3u8?') && u.includes('token=tok-popout') && u.includes('sig=sig')),
@@ -2605,7 +2610,7 @@ function playlistCapture() {
         assert.ok(!posted.variantUrl.includes('SECRET'), 'the signed query survived redaction');
         assert.ok(!posted.variantUrl.includes('AnOpaqueSignedPlaylistNameWellOverThirtyTwoChars'),
             'the opaque path segment was not tokenised');
-        assert.ok(posted.variantUrl.includes('video-edge-x.hls.ttvnw.net'), 'host shape lost');
+        assert.strictEqual(new URL(posted.variantUrl).hostname, 'video-edge-x.hls.ttvnw.net', 'host shape lost');
     });
 
     check('capture: the posted-poll cap still bounds a very long break', () => {
@@ -5772,13 +5777,15 @@ function earlyReleaseExperiments() {
             const indent = lines[start].match(/^\s*/)[0];
             const end = lines.findIndex((l, i) => i > start && l === indent + '} else {');
             const posted = [], logged = [];
-            new Function('streamInfo', 'postMessage', 'console', 'skipReloadAfterRelease', lines.slice(start + 1, end).join('\n'))(
-                si, (m) => posted.push(m), { log: (m) => logged.push(String(m)) }, skip);
+            new Function('streamInfo', 'postMessage', 'console', 'skipReloadAfterRelease', 'allBackupsAdLadenAtEnd', lines.slice(start + 1, end).join('\n'))(
+                si, (m) => posted.push(m), { log: (m) => logged.push(String(m)) }, skip, si.AllBackupsAdLadenAt > 0);
             return { posted, logged };
         };
         check(file + ': a no-strip break from a committed backup skips its reload, tells the main thread, and says so', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'autoplay', AdSegmentsSeenThisBreak: true }, true);
-            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'autoplay' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'autoplay', allBackupsAdLaden: false }]);
+            const fallback = noStrip({ LastCommittedBackupPlayerType: 'autoplay', AllBackupsAdLadenAt: 1 }, true);
+            assert.deepStrictEqual(fallback.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'autoplay', allBackupsAdLaden: true }]);
             assert.ok(r.logged.some((l) => l.includes('reload skipped (EarlyReleaseSkipReload)')) && !r.logged.some((l) => l.includes('reload follows')), r.logged.join('\n'));
         });
         check(file + ': without the skip the committed backup still gets its hard reload', () => {
@@ -5793,7 +5800,7 @@ function earlyReleaseExperiments() {
             const logs = [], reloads = [];
             let timer = null, delay = 0;
             new Function('e', 'getPlayerVideoElement', 'playerBufferState', 'setTimeout', 'console', 'doTwitchPlayerTask', block)(
-                { data: { key: 'EarlyReleaseReloadSkipped', backup: 'autoplay' } }, () => v, state, (fn, ms) => { timer = fn; delay = ms; }, { log: (m) => logs.push(m) }, (...a) => reloads.push(a));
+                { data: { key: 'EarlyReleaseReloadSkipped', backup: 'autoplay', allBackupsAdLaden: !!o.allBackupsAdLaden } }, () => v, state, (fn, ms) => { timer = fn; delay = ms; }, { log: (m) => logs.push(m) }, (...a) => reloads.push(a));
             Object.assign(v, o.after || {});
             if (o.otherReload) { state.lastReloadAt = 6; }
             timer();
@@ -5823,6 +5830,11 @@ function earlyReleaseExperiments() {
                 assert.deepStrictEqual(r.reloads, [[false, true, 'early']], JSON.stringify(after));
                 assert.ok(r.logs.includes('reloading after all'));
             }
+        });
+        check(file + ': a stalled player keeps the skip when that break ended on an ad-laden backup', () => {
+            const r = check4s({ allBackupsAdLaden: true, after: { currentTime: 100.5 } });
+            assert.deepStrictEqual(r.reloads, []);
+            assert.ok(r.logs.includes('fallback ended on an ad-laden backup'));
         });
         check(file + ': a user pause is left alone, and so is a player something else reloaded', () => {
             assert.deepStrictEqual(check4s({ userPause: true, after: { paused: true } }).reloads, []);

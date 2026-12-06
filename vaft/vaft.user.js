@@ -710,6 +710,8 @@
                                 console.log('[AD DEBUG] Skipped-reload check: playback resumed without it — playhead advanced ' + advanced.toFixed(1) + 's in 4s, ' + desc + (Number.isFinite(behindLive) ? ', ' + behindLive.toFixed(1) + 's behind live' : '') + fromBackup);
                             } else if (v && v.paused && playerBufferState.userPauseIntent) {
                                 console.log('[AD DEBUG] Skipped-reload check: paused by the user, leaving it (' + desc + ')');
+                            } else if (e.data.allBackupsAdLaden) {
+                                console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + desc + ')' + fromBackup + ' — fallback ended on an ad-laden backup, reload skipped');
                             } else {
                                 console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + (Number.isFinite(advanced) ? 'advanced ' + advanced.toFixed(1) + 's in 4s, ' : '') + desc + ')' + fromBackup + ' — reloading after all');
                                 doTwitchPlayerTask(false, true, 'early');
@@ -3025,6 +3027,7 @@
                 // after a released main playlist, which puts the player on main's own live segments before
                 // the break ends; never on ModifiedM3U8, which only a reload undoes.
                 const skipReloadAfterRelease = EarlyReleaseSkipReload && EarlyAdRelease && streamInfo.EarlyReleasedSources.has('main') && !streamInfo.IsUsingModifiedM3U8;
+                const allBackupsAdLadenAtEnd = streamInfo.AllBackupsAdLadenAt > 0;
                 // Only count toward false-positive guard if the m3u8 lacked high-confidence ad markers.
                 // Confirmed ads (with X-TV-TWITCH-AD-AD-SESSION-ID etc.) that produce 0 strips are real ads
                 // we successfully avoided via clean backup — not false positives.
@@ -3103,7 +3106,7 @@
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null });
+                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null, allBackupsAdLaden: allBackupsAdLadenAtEnd });
                     } else if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
                         const reason = isAutoplay ? 'autoplay (360p) — restoring Source quality' : streamInfo.LastCommittedBackupPlayerType + ' — flushing MediaSource to prevent A/V desync accumulation';
@@ -3168,7 +3171,7 @@
                     });
                 } else if (reloadSkippedAfterRelease) {
                     console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null });
+                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null, allBackupsAdLaden: allBackupsAdLadenAtEnd });
                 } else {
                     if (tooSoonSinceLastReload) {
                         console.log('[AD DEBUG] Skipping reload — last reload was ' + ((Date.now() - streamInfo.LastPlayerReload) / 1000).toFixed(0) + 's ago (cooldown: ' + effectiveCooldown + 's' + (recentReloads >= 3 ? ', auto-escalated from ' + recentReloads + ' reloads in 5min' : '') + ')');

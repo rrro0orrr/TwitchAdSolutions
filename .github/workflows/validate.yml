@@ -1,4 +1,6 @@
 name: Validate JS
+permissions:
+  contents: read
 
 on:
   push:
