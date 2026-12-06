@@ -602,18 +602,8 @@ twitch-videoad.js text/javascript
                         playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
                         // Every backup type had ads this break, so the worker holds one (AllBackupsAdLadenAt). The stall reloads below read this: a reload opens a fresh session with its own ad.
-                        const wasAllBackupsAdLaden = !!playerBufferState.allBackupsAdLaden;
-                        const wasInAdBreak = !!playerBufferState.inAdBreak;
                         playerBufferState.allBackupsAdLaden = !!(e.data.hasAds && e.data.allBackupsAdLaden);
-                        // The break just ended on a fallback every type was ad-laden with: any reload
-                        // now would open a fresh session serving the same playlist. doTwitchPlayerTask
-                        // and the skipped-reload check honour this; it clears when ads start.
-                        const backupEndedOnFallback = wasInAdBreak && wasAllBackupsAdLaden && !e.data.hasAds;
-                        playerBufferState.backupEndedInAdLaden = e.data.hasAds ? false : backupEndedOnFallback;
-                        if (!e.data.hasAds) {
-                            playerBufferState.loggedAdLadenStallSkip = false;
-
-                        }
+                        if (!e.data.hasAds) { playerBufferState.loggedAdLadenStallSkip = false; }
                         // Track backup stream switches (start and end of ad break)
                         if (e.data.hasAds !== !!playerBufferState.inAdBreak) {
                             playerBufferState.lastBackupSwitchAt = Date.now();
@@ -676,9 +666,11 @@ twitch-videoad.js text/javascript
                                 console.log('[AD DEBUG] Skipped-reload check: playback resumed without it — playhead advanced ' + advanced.toFixed(1) + 's in 4s, ' + desc + (Number.isFinite(behindLive) ? ', ' + behindLive.toFixed(1) + 's behind live' : '') + fromBackup);
                             } else if (v && v.paused && playerBufferState.userPauseIntent) {
                                 console.log('[AD DEBUG] Skipped-reload check: paused by the user, leaving it (' + desc + ')');
-                            } else if (playerBufferState.backupEndedInAdLaden) {
-                                console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + (Number.isFinite(advanced) ? 'advanced ' + advanced.toFixed(1) + 's in 4s, ' : '') + desc + ')' + fromBackup + ' — fallback ended on an ad-laden backup, reload skipped');
-                                return;
+                            } else if (e.data.allBackupsAdLaden) {
+                                console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + desc + ')' + fromBackup + ' — fallback ended on an ad-laden backup, reload skipped');
+                            } else {
+                                console.log('[AD DEBUG] Skipped-reload check: playback did not resume (' + (Number.isFinite(advanced) ? 'advanced ' + advanced.toFixed(1) + 's in 4s, ' : '') + desc + ')' + fromBackup + ' — reloading after all');
+                                doTwitchPlayerTask(false, true, 'early');
                             }
                         }, 4000);
                     } else if (e.data.key == 'ReloadPlayer') {
@@ -2869,6 +2861,7 @@ twitch-videoad.js text/javascript
                 // below. Only after a released main playlist, which puts the player on main's own live
                 // segments before the break ends; never on ModifiedM3U8, which only a reload undoes.
                 const skipReloadAfterRelease = EarlyReleaseSkipReload && EarlyAdRelease && streamInfo.EarlyReleasedSources.has('main') && !streamInfo.IsUsingModifiedM3U8;
+                const allBackupsAdLadenAtEnd = streamInfo.AllBackupsAdLadenAt > 0;
                 // Only count toward false-positive guard if it was NOT a CSAI-only break
                 // and not a backup-swap-first break. CSAI breaks are real ads delivered
                 // outside the m3u8 — they legitimately produce 0 stripped segments.
@@ -2965,7 +2958,7 @@ twitch-videoad.js text/javascript
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null });
+                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null, allBackupsAdLaden: allBackupsAdLadenAtEnd });
                     } else if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
                         const reason = isAutoplay ? 'autoplay (360p) — restoring Source quality' : streamInfo.LastCommittedBackupPlayerType + ' — flushing MediaSource to prevent A/V desync accumulation';
@@ -3013,7 +3006,7 @@ twitch-videoad.js text/javascript
                     });
                 } else if (reloadSkippedAfterRelease) {
                     console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null });
+                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType || null, allBackupsAdLaden: allBackupsAdLadenAtEnd });
                 } else {
                     if (tooSoonSinceLastReload) {
                         console.log('[AD DEBUG] Skipping reload — last reload was ' + ((Date.now() - streamInfo.LastPlayerReload) / 1000).toFixed(0) + 's ago (cooldown: ' + effectiveCooldown + 's' + (recentReloads >= 3 ? ', auto-escalated from ' + recentReloads + ' reloads in 5min' : '') + ')');
@@ -3200,7 +3193,6 @@ twitch-videoad.js text/javascript
         fixAttempts: 0,
         lastFixTime: 0,
         allBackupsAdLaden: false,// worker is holding an ad-laden backup: every type had ads this break
-        backupEndedInAdLaden: false,// the break's fallback was also ad-laden when it ended: a reload at the end just opens a fresh session with its own ad
         loggedAdLadenStallSkip: false,
         isLive: true
     };
@@ -4210,17 +4202,6 @@ twitch-videoad.js text/javascript
                     console.log('[AD DEBUG] Latency unknown (seekable unavailable) — proceeding with reload');
                 } else if (latencySec > 7) {
                     console.log('[AD DEBUG] Player playing but ' + latencySec.toFixed(1) + 's behind live — proceeding with reload to reset latency');
-                } else if (playerBufferState.backupEndedInAdLaden) {
-                    // The break ended on a backup every type was ad-laden with. This "healthy"
-                    // player is a fallback that Twitch itself re-marked for ads at the end of this
-                    // same break, so a reload now opens a fresh session whose playlist still serves
-                    // its own ad — and if it does not clear within one window we try again on the
-                    // next poll. Same guard as the all-backups-ad-laden stall skip; without it every
-                    // reload at that point is a no-op that burns cooldown, and repeated ones are the
-                    // cascade 68.5.74 removed (TwitchAdSolutions #290).
-                    console.log('[AD DEBUG] Skipping reload — fallback break ended on an ad-laden backup; reloading now would serve its own ad');
-                    postTwitchWorkerMessage('ReloadSkipped');
-                    return;
                 } else {
                     console.log('[AD DEBUG] Skipping reload — player healthy (readyState=' + video.readyState + ', playing, latency=' + latencySec.toFixed(1) + 's)');
                     postTwitchWorkerMessage('ReloadSkipped');
