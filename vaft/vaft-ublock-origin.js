@@ -211,7 +211,8 @@ twitch-videoad.js text/javascript
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
             AllBackupsAdLadenAt: 0,
-            MainHeldForAdsAt: 0,// main held through the ad because the backup on offer is a separate session numbered far behind it
+            MainHeldForAdsAt: 0,// main held through the ad because switching backups would not help
+            MainHeldRetryAt: 0,// contaminated last resort: permit a bounded fresh search, unlike an incompatible clean backup
             HeldSessionRecheck: null,// the hold's recheck of this break's ad-laden sessions: { sessions: Map<type, session>, counts for the end-of-break line }
             LoggedEarlyReloadSkipThisBreak: false,
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
@@ -2367,6 +2368,7 @@ twitch-videoad.js text/javascript
                 streamInfo.AllBackupsAdLadenAt = 0;
                 streamInfo.HeldSessionRecheck = null;
                 streamInfo.MainHeldForAdsAt = 0;
+                streamInfo.MainHeldRetryAt = 0;
                 streamInfo.LoggedEarlyReloadSkipThisBreak = false;
                 streamInfo.EarlyReleasedSources.clear();
                 streamInfo.EarlyReleaseCarryOver = false;
@@ -2805,9 +2807,11 @@ twitch-videoad.js text/javascript
             // (68.5.143, testing since 715.0.84). This re-searched every 20s; in seven held field breaks every re-search
             // came back numbered from 0 with its own ad, ~6 fresh tokens each time, each a new session Twitch can give
             // an ad to, while main releases itself when its ad ends. The held-session recheck still runs. Cleared at
-            // break start, teardown and on any commit. Set only on AVC streams, so isEnhanced needs no test here.
-            const holdingMain = streamInfo.MainHeldForAdsAt > 0;
+            // break start, teardown and on any commit. A main hold caused only by an all-ad fallback can retry
+            // after the bounded interval. Set only on AVC streams, so isEnhanced needs no test here.
+            const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (!streamInfo.MainHeldRetryAt || Date.now() < streamInfo.MainHeldRetryAt);
             if (holdingMain) { playerTypesToTry.length = 0; }
+            else if (streamInfo.MainHeldRetryAt > 0) { streamInfo.MainHeldRetryAt = Date.now() + lastResortHoldMs; }
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
@@ -2936,6 +2940,19 @@ twitch-videoad.js text/javascript
                                         fallbackM3u8 = m3u8Text;
                                         fallbackHasAds = backupHasAds;
                                     }
+                                    // Keep this ad-laden session for the hold's recheck below (TTV-AB 32.0.0): its ad ends
+                                    // within the break, and rechecking it costs a playlist fetch, not a new token. Record every AVC candidate, including autoplay and the last candidate,
+                                    // before a possible early exit.
+                                    if (backupHasAds && !isEnhanced) {
+                                        if (!streamInfo.HeldSessionRecheck) { streamInfo.HeldSessionRecheck = { sessions: new Map(), checks: 0, adFree: 0, firstAdFreeAt: 0, selectedType: '', selectedAt: 0, skipLogged: false }; }
+                                        // A fresh session for a type already watched has its own new ad, which ends later: keep whichever ends first.
+                                        const heldAdWindow = getDeclaredAdWindow(m3u8Text);
+                                        const heldAdEnd = Math.max(heldAdWindow.podEndMs, heldAdWindow.endMs);
+                                        const heldKnown = streamInfo.HeldSessionRecheck.sessions.get(playerType);
+                                        if (!heldKnown || !(heldKnown.adEnd > 0) || (heldAdEnd > 0 && heldAdEnd < heldKnown.adEnd)) {
+                                            streamInfo.HeldSessionRecheck.sessions.set(playerType, { encodingsM3u8: encodingsM3u8, url: streamM3u8Url, adEnd: heldAdEnd, cleanEdge: 0, lookedAt: 0 });
+                                        }
+                                    }
                                     if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
                                         if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && backupUsable) {
                                             // Logged (and the rescue flag set) after the numbering check below, only if this backup is still served then.
@@ -2947,19 +2964,6 @@ twitch-videoad.js text/javascript
                                         backupCommitHasAds = backupHasAds;
                                         backupCommitFresh = isFreshM3u8;
                                         break;
-                                    }
-                                    // Keep this ad-laden session for the hold's recheck below (TTV-AB 32.0.0): its ad ends
-                                    // within the break, and rechecking it costs a playlist fetch, not a new token. The
-                                    // newest per type, full quality only (autoplay is the 360p last resort) and AVC only.
-                                    if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {
-                                        if (!streamInfo.HeldSessionRecheck) { streamInfo.HeldSessionRecheck = { sessions: new Map(), checks: 0, adFree: 0, firstAdFreeAt: 0, selectedType: '', selectedAt: 0, skipLogged: false }; }
-                                        // A fresh session for a type already watched has its own new ad, which ends later: keep whichever ends first.
-                                        const heldAdWindow = getDeclaredAdWindow(m3u8Text);
-                                        const heldAdEnd = Math.max(heldAdWindow.podEndMs, heldAdWindow.endMs);
-                                        const heldKnown = streamInfo.HeldSessionRecheck.sessions.get(playerType);
-                                        if (!heldKnown || !(heldKnown.adEnd > 0) || (heldAdEnd > 0 && heldAdEnd < heldKnown.adEnd)) {
-                                            streamInfo.HeldSessionRecheck.sessions.set(playerType, { encodingsM3u8: encodingsM3u8, url: streamM3u8Url, adEnd: heldAdEnd, cleanEdge: 0, lookedAt: 0 });
-                                        }
                                     }
                                     if (backupHasAds) {
                                         if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
@@ -2997,7 +3001,7 @@ twitch-videoad.js text/javascript
                                     if (backupHasAds && playerTypeIndex >= playerTypesToTry.length - 1) {
                                         if (!holdingLastResort) {
                                                 if (!(streamInfo.MainHeldForAdsAt > 0)) {// with main held, the check before the commit overrides this, so the line would say something untrue on every search
-                                                    console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as last-resort fallback, holding it for 10s instead of searching every poll' + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
+                                                    console.log('[AD DEBUG] All backup player types ad-laden — considering ' + playerType + ' as last-resort fallback, limiting full searches to every 10s' + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
                                                 }
                                             streamInfo.AllBackupsAdLadenAt = Date.now();
                                         }
@@ -3145,8 +3149,16 @@ twitch-videoad.js text/javascript
                 const mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
                 const backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
                 const numberedAhead = !numberedBehind && !edgeBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
-                if (numberedBehind || edgeBehind || numberedAhead) {
-                    if (!streamInfo.BreakCommitNotes.has('mainheld')) {
+                // If we are still on main, switching to an all-ad last resort cannot provide a picture.
+                // Keep its session for rechecks and search again at the existing bounded cadence.
+                const contaminatedLastResort = backupCommitHasAds && !/^#EXTINF:[^\r\n]*,live/m.test(backupM3u8)
+                    && !streamInfo.LastCommittedBackupPlayerType
+                    && !isDoingMinimalRequests && (streamInfo.MainHeldRetryAt > 0 || backupCommitReason === 'last resort' || backupCommitReason === 'last type tried, no fallback fetched');
+                if (contaminatedLastResort || numberedBehind || edgeBehind || numberedAhead) {
+                    if (contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
+                        streamInfo.BreakCommitNotes.add('mainheld-contaminated');
+                        console.log('[AD DEBUG] Holding main — last-resort backup also carries ads; rechecking saved sessions and retrying within 10s');
+                    } else if (!contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld')) {
                         streamInfo.BreakCommitNotes.add('mainheld');
                         console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup '
                             + (numberedBehind
@@ -3157,6 +3169,7 @@ twitch-videoad.js text/javascript
                             + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
                     }
                     streamInfo.MainHeldForAdsAt = Date.now();
+                    streamInfo.MainHeldRetryAt = contaminatedLastResort ? Date.now() + lastResortHoldMs : 0;
                     streamInfo.AllBackupsAdLadenAt = 0;// the backup hold and its recheck would only offer such sessions again
                     streamInfo.ActiveBackupPlayerType = null;// the banner and later commits must not name a backup no longer served
                     streamInfo.LastServedBackupM3u8 = null;// nor may the release log describe a switch from one
@@ -3165,7 +3178,7 @@ twitch-videoad.js text/javascript
                     backupCommitHasAds = false;
                 }
             }
-            if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; }
+            if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; streamInfo.MainHeldRetryAt = 0; }
             if (heldServedType && backupM3u8 && backupPlayerType === heldServedType) {
                 streamInfo.BackupEncodingsM3U8Cache[heldServedType] = heldServedMaster;// the polls that follow fetch it on this session
             } else if (heldServedType) {
@@ -3309,7 +3322,7 @@ twitch-videoad.js text/javascript
             const allBackupsAdLaden = streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;// a reload is a fresh session with its own ad either way
             if (allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.LoggedEarlyReloadSkipThisBreak) {
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
-                console.log('[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding the backup instead');
+                console.log('[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding ' + (streamInfo.MainHeldForAdsAt > 0 ? 'main' : 'the backup') + ' instead');
             }
             // As on the sticky path: no early reload within 3s of a reload, which already replaces the player.
             const ownEarlyReload = streamInfo.EarlyReloadSentAt > 0 && streamInfo.LastPlayerReload >= streamInfo.EarlyReloadSentAt && streamInfo.LastPlayerReload - streamInfo.EarlyReloadSentAt < 5000;
@@ -3456,7 +3469,7 @@ twitch-videoad.js text/javascript
                 // Which backup carried the break and what finding it cost, so the summary does not have to be pieced
                 // together from the search lines above it. Read before the teardown clears LoggedBackupAdsByType.
                 const breakSummary = '; ' + (streamInfo.MainHeldForAdsAt > 0// main held at the end: its ad was blanked, whatever was served before
-                    ? 'ended on main with its ad blanked (no backup in step with it' + (streamInfo.LastCommittedBackupPlayerType ? '; ' + streamInfo.LastCommittedBackupPlayerType + ' served before that' : '') + ')'
+                    ? 'ended on main with its ad blanked (' + (streamInfo.MainHeldRetryAt > 0 ? 'no clean backup found' : 'no backup in step with it') + (streamInfo.LastCommittedBackupPlayerType ? '; ' + streamInfo.LastCommittedBackupPlayerType + ' served before that' : '') + ')'
                     : streamInfo.LastCommittedBackupPlayerType ? 'served from ' + streamInfo.LastCommittedBackupPlayerType + (streamInfo.BreakCommitNotes.has('mainheld') ? ' (main held for part of it)' : '') : 'no backup committed')
                     + ', ' + (streamInfo.LoggedBackupAdsByType ? streamInfo.LoggedBackupAdsByType.size : 0) + ' backup type(s) had ads, '
                     + streamInfo.BreakTokenFetches + ' fresh token(s)';
@@ -3513,6 +3526,7 @@ twitch-videoad.js text/javascript
                 streamInfo.AllBackupsAdLadenAt = 0;
                 streamInfo.HeldSessionRecheck = null;// read by the held-sessions line above
                 streamInfo.MainHeldForAdsAt = 0;
+                streamInfo.MainHeldRetryAt = 0;
                 streamInfo.LoggedEarlyReloadSkipThisBreak = false;
                 streamInfo.EarlyReleaseCarryOver = streamInfo.EarlyReleasedSources.has('main');
                 streamInfo.EarlyReleasedSources.clear();
