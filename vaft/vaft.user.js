@@ -2971,7 +2971,8 @@
             // (68.5.143, testing since 715.0.84). This re-searched every 20s; in seven held field breaks every re-search
             // came back numbered from 0 with its own ad, ~6 fresh tokens each time, each a new session Twitch can give
             // an ad to, while main releases itself when its ad ends. The held-session recheck still runs. Cleared at
-            // break start, teardown and on any commit. Set only on AVC streams, so isEnhanced needs no test here.
+            // break start, teardown and on any commit. A main hold caused only by an all-ad fallback can retry
+            // after the bounded interval. Set only on AVC streams, so isEnhanced needs no test here.
             const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (!streamInfo.MainHeldRetryAt || Date.now() < streamInfo.MainHeldRetryAt);
             if (holdingMain) { playerTypesToTry.length = 0; }
             else if (streamInfo.MainHeldRetryAt > 0) { streamInfo.MainHeldRetryAt = Date.now() + lastResortHoldMs; }
@@ -3312,9 +3313,10 @@
                 const mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
                 const backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
                 const numberedAhead = !numberedBehind && !edgeBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
-                // If we are still on main, switching to a last-resort ad playlist cannot provide a picture.
+                // If we are still on main, switching to an all-ad last resort cannot provide a picture.
                 // Keep its session for rechecks and search again at the existing bounded cadence.
-                const contaminatedLastResort = backupCommitHasAds && !streamInfo.LastCommittedBackupPlayerType
+                const contaminatedLastResort = backupCommitHasAds && !/^#EXTINF:[^\r\n]*,live/m.test(backupM3u8)
+                    && !streamInfo.LastCommittedBackupPlayerType
                     && !isDoingMinimalRequests && (streamInfo.MainHeldRetryAt > 0 || backupCommitReason === 'last resort' || backupCommitReason === 'last type tried, no fallback fetched');
                 if (contaminatedLastResort || numberedBehind || edgeBehind || numberedAhead) {
                     if (contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
