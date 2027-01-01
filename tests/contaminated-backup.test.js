@@ -34,6 +34,7 @@ for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
         context.getAccessToken = async (_channel, type, signedOut) => {
             tokens.push(type);
             auth.push([type, signedOut]);
+            if (refuseSignedOut === 'missing' && signedOut) return { status: 200, json: async () => ({ data: {} }) };
             return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: type + (refuseSignedOut && signedOut ? ':out' : '') } } }) };
         };
         const fetch = async input => {
@@ -43,12 +44,12 @@ for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
             const type = u.pathname.slice(8, -5);
             variants.push(type);
             const clean = Array.isArray(cleanType) ? cleanType.includes(type) : type === cleanType;
-            const seq = typeof backupSeq === 'object' ? (backupSeq[type] ?? 100) : backupSeq;
+            const seq = typeof backupSeq === 'function' ? backupSeq(type, tokens.filter(t => t === type).length) : typeof backupSeq === 'object' ? (backupSeq[type] ?? 100) : backupSeq;
             const text = playlist(!clean, type, seq);
             return new Response(text + (type === partialType ? '#EXTINF:2.000,live\nhttps://fixture.invalid/partial-live.ts\n' : ''));
         };
         context.fetch = fetch;
-        return { stream, context, tokens, auth, variants, messages, poll: () => context.processM3U8(url, playlist(true, 'main'), fetch), advance: ms => { now += ms; }, setClean: t => { cleanType = t; } };
+        return { stream, context, tokens, auth, variants, messages, poll: () => context.processM3U8(url, playlist(true, 'main'), fetch), advance: ms => { now += ms; }, setClean: t => { cleanType = t; }, setSequences: seq => { backupSeq = seq; } };
     }
 
     test(file + ': all contaminated backups keep main and are rechecked without fresh tokens during hold', async () => {
@@ -172,6 +173,40 @@ for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
         assert.ok(result.includes('/site.ts'));
         assert.equal(h.stream.ActiveBackupPlayerType, 'site');
         assert.equal(h.auth.filter(([type]) => type === 'site').length, 2);
+    });
+
+    test(file + ': missing token threshold schedules the refused types once signed in', async () => {
+        const h = fixture('dashboard', null, 100, 'missing');
+        await h.poll();
+        assert.equal(h.stream.ActiveBackupPlayerType, 'dashboard');
+        assert.equal(h.auth.filter(([type, signedOut]) => type === 'channel_home_live' && !signedOut).length, 1);
+    });
+
+    test(file + ': incompatible cached master is retired for the next bounded search', async () => {
+        const h = fixture('site', null, (type, count) => type === 'site' && count > 1 ? 100 : 0);
+        await h.poll();
+        assert.equal(h.stream.ActiveBackupPlayerType, null);
+        assert.equal(h.stream.BackupEncodingsM3U8Cache.site, null);
+        h.advance(31000);
+        const result = await h.poll();
+        assert.ok(result.includes('/site.ts'));
+        assert.equal(h.stream.ActiveBackupPlayerType, 'site');
+        assert.ok(h.tokens.filter(t => t === 'site').length > 1);
+    });
+
+    test(file + ': a prior clean commit does not allow an all-ad backup after main is held', async () => {
+        const h = fixture('site', null, { autoplay: 0 });
+        await h.poll();
+        h.setClean(null);
+        h.advance(2000);
+        await h.poll();
+        assert.equal(h.stream.ActiveBackupPlayerType, null);
+        h.setSequences(100);
+        h.advance(31000);
+        const result = await h.poll();
+        assert.ok(result.includes('/main.ts'));
+        assert.equal(h.stream.ActiveBackupPlayerType, null);
+        assert.ok(h.stream.MainHeldForAdsAt > 0);
     });
 
     test(file + ': continuity previews early release without changing state or rebasing', () => {

@@ -6277,7 +6277,7 @@ function lastResortHold() {
         check(file + ': a full search ending all-ad starts the hold and says so', () => {
             const r = lastResort(false);
             assert.ok(r.si.AllBackupsAdLadenAt > 0);
-            assert.ok(r.logs.some((l) => /holding it for 10s instead of searching every poll/.test(l)), r.logs.join(' | '));
+            assert.ok(r.logs.some((l) => (VAFT.indexOf(file) < 2 ? /limiting full searches to every 10s/ : /holding it for 10s instead of searching every poll/).test(l)), r.logs.join(' | '));
         });
         check(file + ': a held poll neither renews the hold nor repeats the line', () => {
             const r = lastResort(true);
@@ -10522,8 +10522,13 @@ function signedOutBackupTokens() {
                 assert.ok(/refused for 3 backup types in a row on this channel \(site, embed, popout; last: usher HTTP 403\) — requesting its backups signed in from now on/.test(logs[0]), logs[0]);
             } finally { console.log = realLog; }
             const src = extractFunction(file, 'processM3U8');
-            assert.ok(src.includes("if (backupSignedOut) { noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token'); }\n                                    continue;"), 'a missing token counts');
-            assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            if (VAFT.indexOf(file) < 2) {
+                assert.ok(src.includes("if (backupSignedOut && noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token')) { retryRefusedSignedIn(); break; }"), 'a missing token counts and schedules signed-in retries once');
+                assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        if (noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            } else {
+                assert.ok(src.includes("if (backupSignedOut) { noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token'); }\n                                    continue;"), 'a missing token counts');
+                assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            }
             assert.ok(src.includes('streamInfo.LoggedTokenFailureStreak = false;\n                                    if (backupSignedOut) { streamInfo.SignedOutRefusedTypes.clear(); }'), 'a fetched playlist list resets the count');
             assert.ok(read(file).includes('${noteSignedOutBackupFailure.toString()}'), 'serialized into the worker blob');
         });
@@ -10672,9 +10677,11 @@ function behindBackupSkipped() {
         check(file + ': a clean backup dated more than 20s behind main is skipped in the search loop; within 20s it is used', () => {
             const src = read(file);
             const a = src.indexOf(START);
-            const e = src.indexOf(END, a);
+            const release = src.includes('function getBackupContinuityIssue(');
+            const releaseEnd = '                                    const backupUsable = !backupHasAds;';
+            const e = src.indexOf(release ? releaseEnd : END, a);
             assert.ok(a > 0 && e > a, 'decision not found');
-            const b = src.indexOf('}\n', e) + 2;
+            const b = release ? e + releaseEnd.length : src.indexOf('}\n', e) + 2;
             const block = src.slice(a, b);
             assert.ok(src.includes('if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {'),
                 'the commit condition must read backupUsable');
@@ -10682,18 +10689,19 @@ function behindBackupSkipped() {
             const pl = (edge, ads) => '#EXTM3U\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
                 + (edge ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edge).toISOString() + '\n' : '') + '#EXTINF:2.000,live\nhttps://x/a.ts\n';
             const run = (o) => {
-                const logs = []; const si = { BreakCommitNotes: o.notes || new Set() };
+                const logs = []; const si = { BreakCommitNotes: o.notes || new Set(), EarlyReleasedSources: new Set(), BackupEncodingsM3U8Cache: {} };
+                const helpers = release ? ['getPlaylistEdgeMs', 'getBackupContinuityIssue', 'getDeclaredAdWindow', 'earlyReleasePlaylist'] : ['getPlaylistEdgeMs'];
                 const r = new Function('textStr', 'm3u8Text', 'isEnhanced', 'IsAdStrippingEnabled', 'EarlyAdRelease', 'streamInfo', 'playerType', 'console',
-                    extractFunction(file, 'getPlaylistEdgeMs')
-                    + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false });\n"
-                    + block + '\nreturn { backupUsable, backupHasAds };')(
+                    helpers.map(name => extractFunction(file, name)).join('\n')
+                    + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false }); let sawIncompatibleClean = false;\n"
+                    + 'for (let i = 0; i < 1; i++) {\n' + block + '\nreturn { backupUsable, backupHasAds };\n}\nreturn { backupUsable: false, backupHasAds: false, sawIncompatibleClean };')(
                     pl(o.main, true), pl(o.backup, o.ads), !!o.enhanced, o.stripping !== false, true, si, 'autoplay', { log: (m) => logs.push(String(m)) });
                 return Object.assign(r, { logs, si });
             };
             const behind = run({ main: EDGE, backup: EDGE - 63600 });
             assert.strictEqual(behind.backupUsable, false);
             assert.strictEqual(behind.backupHasAds, false, 'still counted as having no ad, so it is not recorded as ad-laden');
-            assert.ok(/Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/.test(behind.logs[0]), behind.logs[0]);
+            assert.ok((release ? /Clean backup \(autoplay\) runs 63\.6s behind main.*trying another type$/ : /Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/).test(behind.logs[0]), behind.logs[0]);
             assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, notes: behind.si.BreakCommitNotes }).logs.length, 0, 'once per type per break');
             for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 3000], [EDGE, EDGE + 9000], [0, EDGE - 60000], [EDGE, 0]]) {
                 assert.strictEqual(run({ main: m, backup: b }).backupUsable, true, 'main ' + m + ' backup ' + b);

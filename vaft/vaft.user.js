@@ -3049,7 +3049,7 @@
                                         streamInfo.LoggedTokenFailureStreak = true;
                                         console.log('[AD DEBUG] Token fetch failed ' + streamInfo.ConsecutiveTokenFetchFailures + ' times consecutively across player types — possible Twitch detection / integrity rotation / rate limiting');
                                     }
-                                    if (backupSignedOut && noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token')) { retryRefusedSignedIn(); }
+                                    if (backupSignedOut && noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token')) { retryRefusedSignedIn(); break; }
                                     continue;
                                 }
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
@@ -3127,7 +3127,9 @@
                                             streamInfo.BreakCommitNotes.add(noteKey);
                                             console.log('[AD DEBUG] Clean backup (' + playerType + ') ' + continuityIssue + ' — trying another type');
                                         }
-                                        // Continue with other types, even when this is a cached or minimal-request candidate.
+                                        // Retire this incompatible cached master so the next bounded search can get a new session.
+                                        // Held-session URLs are tracked separately and remain available for rechecks.
+                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
                                         break;
                                     }
                                     const backupUsable = !backupHasAds;
@@ -3337,13 +3339,13 @@
                 // If we are still on main, switching to an all-ad last resort cannot provide a picture.
                 // Keep its session for rechecks and search again at the existing bounded cadence.
                 const contaminatedLastResort = backupCommitHasAds && !/^#EXTINF:[^\r\n]*,live/m.test(backupM3u8)
-                    && !streamInfo.LastCommittedBackupPlayerType
+                    && !streamInfo.ActiveBackupPlayerType
                     && !isDoingMinimalRequests && (streamInfo.MainHeldRetryAt > 0 || backupCommitReason === 'last resort' || backupCommitReason === 'last type tried, no fallback fetched');
                 if (contaminatedLastResort || continuityIssue) {
-                    if (contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
+                    if (contaminatedLastResort && !continuityIssue && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
                         streamInfo.BreakCommitNotes.add('mainheld-contaminated');
                         console.log('[AD DEBUG] Holding main — last-resort backup also carries ads; rechecking saved sessions and retrying within 10s');
-                    } else if (!contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld')) {
+                    } else if (continuityIssue && !streamInfo.BreakCommitNotes.has('mainheld')) {
                         streamInfo.BreakCommitNotes.add('mainheld');
                         console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup '
                             + continuityIssue
