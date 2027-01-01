@@ -6277,7 +6277,7 @@ function lastResortHold() {
         check(file + ': a full search ending all-ad starts the hold and says so', () => {
             const r = lastResort(false);
             assert.ok(r.si.AllBackupsAdLadenAt > 0);
-            assert.ok(r.logs.some((l) => /holding it for 10s instead of searching every poll/.test(l)), r.logs.join(' | '));
+            assert.ok(r.logs.some((l) => (VAFT.indexOf(file) < 2 ? /limiting full searches to every 10s/ : /holding it for 10s instead of searching every poll/).test(l)), r.logs.join(' | '));
         });
         check(file + ': a held poll neither renews the hold nor repeats the line', () => {
             const r = lastResort(true);
@@ -7348,7 +7348,7 @@ function testingHoldMain() {
             const o = Object.assign({ main: 213, backup: 5, enhanced: false, stripping: true, showing: true, type: 'embed' }, opts);
             // The check and the line after it, both as shipped: that line is what clears the hold on any commit.
             const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
-            const after = src.slice(src.indexOf(head) + head.length).split('\n')[1];
+            const after = src.split('\n').find(line => line.includes('if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0;')) || '';
             if (!shippedBlocks.some((b) => b[0] === file)) { shippedBlocks.push([file, head + '\n' + after]); }
             const block = head + '\n' + (after.includes('MainHeldForAdsAt') ? after : '');
             const logs = [];
@@ -7356,7 +7356,7 @@ function testingHoldMain() {
                 ActiveBackupPlayerType: 'autoplay', LastServedBackupM3u8: '#EXTM3U old' }, o.si || {});
             // getPlaylistEdgeMs as shipped (68.5.127's edge rule calls it; it is worker-serialized already).
             const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
-                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitHasAds };')(
+                extractFunction(file, 'getPlaylistEdgeMs') + '\n' + (src.includes('getBackupContinuityIssue(') ? extractFunction(file, 'getBackupContinuityIssue') : '') + '\nconst EarlyAdRelease = false, isDoingMinimalRequests = false, lastResortHoldMs = 10000, continuityRetryMs = 30000; let backupCommitReason = "clean";\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitHasAds };')(
                 si, media(o.main, true, o.mainEdge), o.enhanced, o.stripping, { log: (m) => logs.push(String(m)) },
                 { b: o.backup === null ? null : media(o.backup, true, o.backupEdge), t: o.type });
             return Object.assign(r, { si, logs });
@@ -7403,7 +7403,7 @@ function testingHoldMain() {
             const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
             const many = (seq, n) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + Array.from({ length: n }, (_, i) => '#EXTINF:2.000,live\nhttps://x/' + (seq + i) + '.ts\n').join('');
             const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
-                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + head + '\nreturn backupM3u8;')(
+                extractFunction(file, 'getPlaylistEdgeMs') + '\n' + (src.includes('getBackupContinuityIssue(') ? extractFunction(file, 'getBackupContinuityIssue') : '') + '\nconst EarlyAdRelease = false, isDoingMinimalRequests = false, lastResortHoldMs = 10000, continuityRetryMs = 30000; let backupCommitReason = "clean";\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + head + '\nreturn backupM3u8;')(
                 { IsShowingAd: true, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 0, MainHeldForAdsAt: 0 }, many(15303, 31), false, true, { log: () => {} }, { b: many(15320, 14), t: 'site' });
             assert.ok(r, 'main frozen at 15303 with 31 segments (newest #15333), backup at 15320-15333: served');
         });
@@ -7452,11 +7452,15 @@ function testingHoldMain() {
         });
         // While main is held the search is skipped for the rest of the break (testing 715.0.84, release 68.5.143;
         // release re-searched every 20s before).
-        check(file + ': while main is held the search is skipped for the rest of the break', () => {
+        check(file + ': while main is held the search observes its retry deadline', () => {
             if (src instanceof Error) { throw src; }
             const at = src.indexOf('const holdingMain = ');
             const lines = src.slice(at, src.indexOf('if (holdingMain) { playerTypesToTry.length = 0; }', at) + 'if (holdingMain) { playerTypesToTry.length = 0; }'.length);
-            const run = (heldAt) => { const list = ['site', 'embed', 'autoplay']; new Function('streamInfo', 'playerTypesToTry', lines)({ MainHeldForAdsAt: heldAt }, list); return list.length; };
+            const run = (heldAt, retryAt = 0) => { const list = ['site', 'embed', 'autoplay']; new Function('streamInfo', 'playerTypesToTry', lines)({ MainHeldForAdsAt: heldAt, MainHeldRetryAt: retryAt }, list); return list.length; };
+            if (src.includes('MainHeldRetryAt')) {
+                assert.strictEqual(run(Date.now() - 5000, Date.now() + 10000), 0);
+                assert.strictEqual(run(Date.now() - 30000, Date.now() - 1), 3);
+            }
             assert.strictEqual(run(Date.now() - 5000), 0);
             assert.strictEqual(run(Date.now() - 21000), 0);
             assert.strictEqual(run(Date.now() - 600000), 0);
@@ -7510,9 +7514,10 @@ function testingHoldMain() {
             assert.ok(stripRun(false, true).includes('snap.ts'), 'snapshot not served');
         });
     }
-    check('hold-main: the numbering check is identical in all four vaft files', () => {
+    check('hold-main: the numbering check is identical within each shipped VAFT pair', () => {
         assert.strictEqual(shippedBlocks.length, 4);
-        for (const [f, b] of shippedBlocks.slice(1)) { assert.strictEqual(b, shippedBlocks[0][1], f); }
+        assert.strictEqual(shippedBlocks[0][1], shippedBlocks[1][1]);
+        assert.strictEqual(shippedBlocks[2][1], shippedBlocks[3][1]);
     });
 }
 
@@ -7788,7 +7793,7 @@ async function heldSessionRecheck() {
             block = src.slice(from, to) + '\nif (state.refuse) { backupM3u8 = null; backupPlayerType = null; }\n'
                 + src.slice(src.indexOf('            if (heldServedType && backupM3u8 && backupPlayerType === heldServedType) {'), src.indexOf('            if (heldServedType && backupM3u8 && backupPlayerType === heldServedType && !heldRecheck.selectedAt) {'))
                 + braceBlock(src, 'if (heldServedType && backupM3u8 && backupPlayerType === heldServedType && !heldRecheck.selectedAt) {');
-            record = braceBlock(src, "if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {");
+            record = braceBlock(src, src.includes("if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {") ? "if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {" : 'if (backupHasAds && !isEnhanced) {');
             helpers = new Function(['getDeclaredAdWindow', 'getLiveMarkerAdOver', 'getPlaylistEdgeMs'].map((n) => extractFunction(file, n)).join('\n')
                 + '\nreturn { getDeclaredAdWindow, getLiveMarkerAdOver, getPlaylistEdgeMs };')();
             shipped.push([file, codeOnly(block), record]);
@@ -7802,7 +7807,7 @@ async function heldSessionRecheck() {
             const fetched = [], logged = [];
             const fn = new Function('streamInfo', 'holdingLastResort', 'isEnhanced', 'realFetch', 'state', 'console',
                 'fetchWithTimeout', 'absolutizePlaylistUris', 'hasAdTags', 'describeVariant', 'getLiveMarkerAdOver', 'getPlaylistEdgeMs',
-                'EarlyAdRelease', 'IsAdStrippingEnabled',
+                'EarlyAdRelease', 'IsAdStrippingEnabled', 'getBackupContinuityIssue', 'textStr',
                 'return (async () => { let backupM3u8 = state.backupM3u8, backupCommitHasAds = state.hasAds, backupPlayerType = state.type,'
                 + ' backupCommitReason = "", backupCommitFresh = true; const backupVariantByType = {};\n'
                 + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitReason, backupCommitHasAds, backupCommitFresh, backupVariantByType }; })();');
@@ -7810,7 +7815,7 @@ async function heldSessionRecheck() {
                 { backupM3u8: o.backupM3u8, hasAds: o.hasAds, type: si.LastCommittedBackupPlayerType, refuse: !!o.refuse },
                 { log: (m) => logged.push(m) },
                 async (_f, url) => { fetched.push(url); const a = answers[url]; return typeof a === 'number' ? { status: a } : { status: 200, text: async () => a }; },
-                (t) => t, (t) => t.includes('twitch-stitched-ad'), () => 'variant', helpers.getLiveMarkerAdOver, helpers.getPlaylistEdgeMs, o.early, true);
+                (t) => t, (t) => t.includes('twitch-stitched-ad'), () => 'variant', helpers.getLiveMarkerAdOver, helpers.getPlaylistEdgeMs, o.early, true, () => '', pl({ live: 3 }));
             return { result, fetched, logged };
         };
         // Runs a scenario's polls; an error becomes the result so the check that reads it fails, not the suite.
@@ -7948,7 +7953,7 @@ async function heldSessionRecheck() {
             assert.strictEqual(rr.result.backupPlayerType, null);
             assert.strictEqual(refused.HeldSessionRecheck.selectedType, '');
             assert.ok(!rr.logged.some((m) => m.includes('serving it')), rr.logged.join(' | '));
-            assert.ok(!refused.HeldSessionRecheck.sessions.has('site'), 'dropped, as on any selection');
+            assert.strictEqual(refused.HeldSessionRecheck.sessions.has('site'), VAFT.indexOf(file) < 2, 'only committed sessions are dropped in the release pair');
             // Cached, its ad now over, it would be the next search's first clean answer, refused again, ending that search.
             assert.strictEqual(refused.BackupEncodingsM3U8Cache.site, null, 'left in the backup cache');
         });
@@ -7979,12 +7984,14 @@ async function heldSessionRecheck() {
             recordOn(si, 'site', { url: 'https://v/known', text: pl({ ad: [4, 5], live: 0 }) });
             assert.strictEqual(si.HeldSessionRecheck.sessions.get('site').url, 'https://v/known', 'an unknown end is replaced');
         });
-        check(file + ': autoplay, a clean session and an HEVC/AV1 stream are not recorded', () => {
+        check(file + ': records eligible ad-laden sessions only', () => {
             const si = { HeldSessionRecheck: null };
             recordOn(si, 'autoplay');
+            assert.strictEqual(!!si.HeldSessionRecheck?.sessions.has('autoplay'), VAFT.indexOf(file) < 2);
             recordOn(si, 'site', { ads: false });
             recordOn(si, 'popout', { enhanced: true });
-            assert.strictEqual(si.HeldSessionRecheck, null);
+            assert.ok(!si.HeldSessionRecheck?.sessions.has('site'));
+            assert.ok(!si.HeldSessionRecheck?.sessions.has('popout'));
         });
         // The search's own ad test, sliced from the shipped line.
         check(file + ': the search counts a backup whose ad is over as clean, and only with EarlyAdRelease', () => {
@@ -8022,11 +8029,11 @@ async function heldSessionRecheck() {
                 'not after every other reorder');
         });
     }
-    check('held-session recheck: the recheck and recording code is identical in all four vaft files', () => {
+    check('held-session recheck: recheck and recording code is identical within each shipped VAFT pair', () => {
         assert.strictEqual(shipped.length, 4);
-        for (const [file, b, r] of shipped.slice(1)) {
-            assert.strictEqual(b, shipped[0][1], file + ' recheck block differs from ' + shipped[0][0]);
-            assert.strictEqual(r, shipped[0][2], file + ' recording block differs from ' + shipped[0][0]);
+        for (const index of [0, 2]) {
+            assert.strictEqual(shipped[index][1], shipped[index + 1][1]);
+            assert.strictEqual(shipped[index][2], shipped[index + 1][2]);
         }
     });
 }
@@ -10515,8 +10522,13 @@ function signedOutBackupTokens() {
                 assert.ok(/refused for 3 backup types in a row on this channel \(site, embed, popout; last: usher HTTP 403\) — requesting its backups signed in from now on/.test(logs[0]), logs[0]);
             } finally { console.log = realLog; }
             const src = extractFunction(file, 'processM3U8');
-            assert.ok(src.includes("if (backupSignedOut) { noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token'); }\n                                    continue;"), 'a missing token counts');
-            assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            if (VAFT.indexOf(file) < 2) {
+                assert.ok(src.includes("if (backupSignedOut && noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token')) { retryRefusedSignedIn(); break; }"), 'a missing token counts and schedules signed-in retries once');
+                assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        if (noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            } else {
+                assert.ok(src.includes("if (backupSignedOut) { noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token'); }\n                                    continue;"), 'a missing token counts');
+                assert.ok(src.includes("if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {\n                                        noteSignedOutBackupFailure("), 'usher 4xx counts, 5xx does not');
+            }
             assert.ok(src.includes('streamInfo.LoggedTokenFailureStreak = false;\n                                    if (backupSignedOut) { streamInfo.SignedOutRefusedTypes.clear(); }'), 'a fetched playlist list resets the count');
             assert.ok(read(file).includes('${noteSignedOutBackupFailure.toString()}'), 'serialized into the worker blob');
         });
@@ -10665,9 +10677,11 @@ function behindBackupSkipped() {
         check(file + ': a clean backup dated more than 20s behind main is skipped in the search loop; within 20s it is used', () => {
             const src = read(file);
             const a = src.indexOf(START);
-            const e = src.indexOf(END, a);
+            const release = src.includes('function getBackupContinuityIssue(');
+            const releaseEnd = '                                    const backupUsable = !backupHasAds;';
+            const e = src.indexOf(release ? releaseEnd : END, a);
             assert.ok(a > 0 && e > a, 'decision not found');
-            const b = src.indexOf('}\n', e) + 2;
+            const b = release ? e + releaseEnd.length : src.indexOf('}\n', e) + 2;
             const block = src.slice(a, b);
             assert.ok(src.includes('if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {'),
                 'the commit condition must read backupUsable');
@@ -10675,18 +10689,19 @@ function behindBackupSkipped() {
             const pl = (edge, ads) => '#EXTM3U\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
                 + (edge ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edge).toISOString() + '\n' : '') + '#EXTINF:2.000,live\nhttps://x/a.ts\n';
             const run = (o) => {
-                const logs = []; const si = { BreakCommitNotes: o.notes || new Set() };
+                const logs = []; const si = { BreakCommitNotes: o.notes || new Set(), EarlyReleasedSources: new Set(), BackupEncodingsM3U8Cache: {} };
+                const helpers = release ? ['getPlaylistEdgeMs', 'getBackupContinuityIssue', 'getDeclaredAdWindow', 'earlyReleasePlaylist'] : ['getPlaylistEdgeMs'];
                 const r = new Function('textStr', 'm3u8Text', 'isEnhanced', 'IsAdStrippingEnabled', 'EarlyAdRelease', 'streamInfo', 'playerType', 'console',
-                    extractFunction(file, 'getPlaylistEdgeMs')
-                    + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false });\n"
-                    + block + '\nreturn { backupUsable, backupHasAds };')(
+                    helpers.map(name => extractFunction(file, name)).join('\n')
+                    + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false }); let sawIncompatibleClean = false;\n"
+                    + 'for (let i = 0; i < 1; i++) {\n' + block + '\nreturn { backupUsable, backupHasAds };\n}\nreturn { backupUsable: false, backupHasAds: false, sawIncompatibleClean };')(
                     pl(o.main, true), pl(o.backup, o.ads), !!o.enhanced, o.stripping !== false, true, si, 'autoplay', { log: (m) => logs.push(String(m)) });
                 return Object.assign(r, { logs, si });
             };
             const behind = run({ main: EDGE, backup: EDGE - 63600 });
             assert.strictEqual(behind.backupUsable, false);
             assert.strictEqual(behind.backupHasAds, false, 'still counted as having no ad, so it is not recorded as ad-laden');
-            assert.ok(/Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/.test(behind.logs[0]), behind.logs[0]);
+            assert.ok((release ? /Clean backup \(autoplay\) runs 63\.6s behind main.*trying another type$/ : /Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/).test(behind.logs[0]), behind.logs[0]);
             assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, notes: behind.si.BreakCommitNotes }).logs.length, 0, 'once per type per break');
             for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 3000], [EDGE, EDGE + 9000], [0, EDGE - 60000], [EDGE, 0]]) {
                 assert.strictEqual(run({ main: m, backup: b }).backupUsable, true, 'main ' + m + ' backup ' + b);

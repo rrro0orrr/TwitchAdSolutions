@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.144
+// @version      68.5.145
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 230;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 231;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -239,7 +239,7 @@
             LastCommittedBackupPlayerType: null,
             AllBackupsAdLadenAt: 0,
             MainHeldForAdsAt: 0,// main held through the ad because switching backups would not help
-            MainHeldRetryAt: 0,// contaminated last resort: permit a bounded fresh search, unlike an incompatible clean backup
+            MainHeldRetryAt: 0,// bounded fresh search while holding main, including incompatible sessions
             HeldSessionRecheck: null,// the hold's recheck of this break's ad-laden sessions: { sessions: Map<type, session>, counts for the end-of-break line }
             LoggedEarlyReloadSkipThisBreak: false,
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
@@ -543,6 +543,7 @@
                     ${applyEarlyAdRelease.toString()}
                     ${reportUnmarkedAdSegments.toString()}
                     ${getPlaylistEdgeMs.toString()}
+                    ${getBackupContinuityIssue.toString()}
                     ${redactPlaylistForCapture.toString()}
                     ${capturePostPoll.toString()}
                     ${armCaptureForCsai.toString()}
@@ -1412,6 +1413,30 @@
         const last = all[all.length - 1].slice('#EXT-X-PROGRAM-DATE-TIME:'.length);
         const ms = Date.parse(last);
         return Number.isFinite(ms) ? ms : 0;
+    }
+    // The same continuity check is used for fresh, retained and finally committed backups.
+    // Preview only a proven early release; never renumber a separate session artificially.
+    function getBackupContinuityIssue(mainText, backupText, streamInfo, source, earlyRelease) {
+        if (earlyRelease && streamInfo && source
+            && (getDeclaredAdWindow(backupText).liveResumeMs > 0 || streamInfo.EarlyReleasedSources.has(source))) {
+            const rel = earlyReleasePlaylist(backupText, 2);
+            if (rel) { backupText = rel.text; }
+        }
+        const mainSeq = parseInt((mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+        const backupSeq = parseInt((backupText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+        if (Number.isFinite(mainSeq) && Number.isFinite(backupSeq) && backupSeq < mainSeq - 10) {
+            return 'is a separate session numbered from segment ' + backupSeq + ', main is at ' + mainSeq + ', and a player switched to it would wait for segments it already has';
+        }
+        const mainEdge = getPlaylistEdgeMs(mainText), backupEdge = getPlaylistEdgeMs(backupText);
+        if (mainEdge > 0 && backupEdge > 0 && mainEdge - backupEdge > 20000) {
+            return 'runs ' + ((mainEdge - backupEdge) / 1000).toFixed(1) + 's behind main (newest segment dated that much earlier), and the player would skip that much of the stream when main returns';
+        }
+        const mainEnd = mainSeq + (mainText.match(/^#EXTINF:/gm) || []).length;
+        const backupEnd = backupSeq + (backupText.match(/^#EXTINF:/gm) || []).length;
+        if (Number.isFinite(mainEnd) && Number.isFinite(backupEnd) && backupEnd > mainEnd + 10) {
+            return 'is numbered far ahead of main (its newest segment #' + backupEnd + ', main\'s #' + mainEnd + '), and a player switched to it and back would wait for segments it already has';
+        }
+        return '';
     }
     function getServerTimeFromM3u8(encodingsM3u8) {
         if (V2API) {
@@ -2819,6 +2844,7 @@
             // clean session became possible between 61s and 83s is not known; a 10s hold looks twice as
             // often, at about twice the tokens while held (23 in that break).
             const lastResortHoldMs = 10000;
+            const continuityRetryMs = 30000;// avoid repeatedly opening mismatched playback sessions
             // The hold is kept past lastResortHoldMs while a recorded session's ad ends within the next 10s and at least
             // 6s before main's, which is when the recheck below would serve it (68.5.136 / 715.0.97). A full search then
             // only opens fresh sessions, each with a new ad that ends later: 2026-12-10, a pre-roll, the search at the
@@ -2967,19 +2993,26 @@
                     playerTypesToTry.push(streamInfo.LastCommittedBackupPlayerType);
                 }
             }
-            // Main held through the ad (see the numbering check before the commit): no further search this break
-            // (68.5.143, testing since 715.0.84). This re-searched every 20s; in seven held field breaks every re-search
-            // came back numbered from 0 with its own ad, ~6 fresh tokens each time, each a new session Twitch can give
-            // an ad to, while main releases itself when its ad ends. The held-session recheck still runs. Cleared at
-            // break start, teardown and on any commit. A main hold caused only by an all-ad fallback can retry
-            // after the bounded interval. Set only on AVC streams, so isEnhanced needs no test here.
+            // Keep rechecking retained sessions; allow a bounded fresh search even when an
+            // incompatible backup was rejected after a clean commit earlier in this break.
             const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (!streamInfo.MainHeldRetryAt || Date.now() < streamInfo.MainHeldRetryAt);
             if (holdingMain) { playerTypesToTry.length = 0; }
-            else if (streamInfo.MainHeldRetryAt > 0) { streamInfo.MainHeldRetryAt = Date.now() + lastResortHoldMs; }
+            else if (streamInfo.MainHeldRetryAt > 0) {
+                streamInfo.MainHeldRetryAt = Date.now() + continuityRetryMs;
+                console.log('[AD DEBUG] Main hold retry — looking for a compatible clean backup');
+            }
+            let sawIncompatibleClean = false;
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
+                // Once the signed-out refusal threshold is reached, revisit those candidates
+                // exactly once in the same search with the now-active signed-in token path.
+                const retryRefusedSignedIn = () => {
+                    const refused = [...streamInfo.SignedOutRefusedTypes];
+                    const retry = refused.filter(type => !playerTypesToTry.slice(playerTypeIndex + 1).some(t => t.replace('-CACHED', '') === type));
+                    playerTypesToTry.splice(playerTypeIndex + 1, 0, ...retry);
+                };
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
                 // 5s (was 15s): in the CSAI-flip world a contaminated backup type can
                 // recover within seconds; the 15s lockout kept us off a now-clean type far
@@ -3016,7 +3049,7 @@
                                         streamInfo.LoggedTokenFailureStreak = true;
                                         console.log('[AD DEBUG] Token fetch failed ' + streamInfo.ConsecutiveTokenFetchFailures + ' times consecutively across player types — possible Twitch detection / integrity rotation / rate limiting');
                                     }
-                                    if (backupSignedOut) { noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token'); }
+                                    if (backupSignedOut && noteSignedOutBackupFailure(streamInfo, realPlayerType, 'no token')) { retryRefusedSignedIn(); break; }
                                     continue;
                                 }
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
@@ -3049,7 +3082,7 @@
                                 } else {
                                     console.log('[AD DEBUG] Usher HTTP ' + encodingsM3u8Response.status + ' for ' + realPlayerType + (backupSignedOut ? ' (signed-out token)' : ''));
                                     if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {
-                                        noteSignedOutBackupFailure(streamInfo, realPlayerType, 'usher HTTP ' + encodingsM3u8Response.status);
+                                        if (noteSignedOutBackupFailure(streamInfo, realPlayerType, 'usher HTTP ' + encodingsM3u8Response.status)) { retryRefusedSignedIn(); }
                                     }
                                 }
                             } else {
@@ -3085,21 +3118,21 @@
                                     // markers ~30s after the ad, and once its live marker has 2 live segments behind the block, the early
                                     // release below drops the block from the served playlist, as it does for main (68.5.118).
                                     const backupHasAds = hasAdTags(m3u8Text) && !(EarlyAdRelease && IsAdStrippingEnabled && getLiveMarkerAdOver(m3u8Text, 2).over);
-                                    // A clean backup dated more than 20s behind main is passed over like an ad-laden one, so the
-                                    // search goes on to the next type instead of committing it and then holding main for the rest
-                                    // of the break over one stale session (the check before the commit, 68.5.127). AVC with
-                                    // stripping only, as that check is: elsewhere main cannot be held.
-                                    let backupBehindMs = 0;
-                                    if (!backupHasAds && !isEnhanced && IsAdStrippingEnabled) {
-                                        const mainEdgeAt = getPlaylistEdgeMs(textStr);
-                                        const backupEdgeAt = getPlaylistEdgeMs(m3u8Text);
-                                        if (mainEdgeAt > 0 && backupEdgeAt > 0) { backupBehindMs = mainEdgeAt - backupEdgeAt; }
+                                    const continuityIssue = !isEnhanced && IsAdStrippingEnabled
+                                        ? getBackupContinuityIssue(textStr, m3u8Text, streamInfo, playerType, EarlyAdRelease) : '';
+                                    if (!backupHasAds && continuityIssue) {
+                                        sawIncompatibleClean = true;
+                                        const noteKey = 'continuity:' + playerType;
+                                        if (!streamInfo.BreakCommitNotes.has(noteKey)) {
+                                            streamInfo.BreakCommitNotes.add(noteKey);
+                                            console.log('[AD DEBUG] Clean backup (' + playerType + ') ' + continuityIssue + ' — trying another type');
+                                        }
+                                        // Retire this incompatible cached master so the next bounded search can get a new session.
+                                        // Held-session URLs are tracked separately and remain available for rechecks.
+                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
+                                        break;
                                     }
-                                    const backupUsable = !backupHasAds && !(backupBehindMs > 20000);
-                                    if (!backupHasAds && !backupUsable && !streamInfo.BreakCommitNotes.has('behind:' + playerType)) {
-                                        streamInfo.BreakCommitNotes.add('behind:' + playerType);
-                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs ' + (backupBehindMs / 1000).toFixed(1) + 's behind main — trying the next type');
-                                    }
+                                    const backupUsable = !backupHasAds;
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                         fallbackHasAds = backupHasAds;
@@ -3232,6 +3265,17 @@
                     const heldEdge = getPlaylistEdgeMs(look.text);
                     if (heldSelected || !(heldEdge > 0)) { continue; }
                     if (!(look.session.cleanEdge > 0 && heldEdge > look.session.cleanEdge)) { look.session.cleanEdge = heldEdge; continue; }
+                    const heldIssue = IsAdStrippingEnabled ? getBackupContinuityIssue(textStr, look.text, streamInfo, look.type, EarlyAdRelease) : '';
+                    if (heldIssue) {
+                        heldRecheck.rejectedContinuity = (heldRecheck.rejectedContinuity || 0) + 1;
+                        look.session.cleanEdge = 0;// rotate rather than favoring incompatible sessions forever
+                        const noteKey = 'held-continuity:' + look.type;
+                        if (!streamInfo.BreakCommitNotes.has(noteKey)) {
+                            streamInfo.BreakCommitNotes.add(noteKey);
+                            console.log('[AD DEBUG] Held session (' + look.type + ') clean but ' + heldIssue + ' — checking other sessions');
+                        }
+                        continue;
+                    }
                     // Worth a switch only if main's own ad ends well after this one: main is released the same way
                     // once its ad is over, so the gain is the gap between the two ends, and each switch is a splice.
                     const heldResumedAt = heldLive.liveResumeMs > 0 ? heldLive.liveResumeMs : heldEdge - 4000;
@@ -3247,7 +3291,6 @@
                 }
                 if (heldSelected) {
                     backupVariantByType[heldSelected.type] = describeVariant(heldSelected.session.encodingsM3u8, heldSelected.session.url);
-                    heldRecheck.sessions.delete(heldSelected.type);
                     backupPlayerType = heldSelected.type;
                     backupM3u8 = heldSelected.text;
                     backupCommitReason = 'clean';
@@ -3292,48 +3335,24 @@
             // blanked, so the numbering never jumps and the early release continues into live. Not on HEVC/AV1,
             // where a blanked segment is error 4000. Backups that share main's numbering (within 10 either way) and are dated within 20s of it are never affected.
             if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {
-                const mainSeqNow = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
-                const backupSeqNow = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
-                const numberedBehind = Number.isFinite(mainSeqNow) && Number.isFinite(backupSeqNow) && backupSeqNow < mainSeqNow - 10;
-                // The same rule on Twitch's own clock (68.5.127 / 715.0.88): a backup whose newest segment is
-                // dated more than 20s before main's is behind live, whatever its numbering. The player lines
-                // the two up by stream time, so at the release it skips the gap: on 2026-12-09 a clean
-                // signed-out autoplay backup served a whole break, then the player jumped 63.6s forward
-                // (buffered 1541.4-1571.3, then 1634.9-1646.9) when main came back. Every other release
-                // switch logged lined up within 2.8-6.0s, so 20s is well clear of normal.
-                const mainEdgeMs = getPlaylistEdgeMs(textStr);
-                const backupEdgeMs = getPlaylistEdgeMs(backupM3u8);
-                const edgeBehindMs = mainEdgeMs > 0 && backupEdgeMs > 0 ? mainEdgeMs - backupEdgeMs : 0;
-                const edgeBehind = !numberedBehind && edgeBehindMs > 20000;
-                // And numbered far ahead (68.5.130 / 715.0.91): a main session opened during a pre-roll is numbered from 0,
-                // while signed-out backup sessions are numbered like a stream in progress, thousands higher, for the rest
-                // of the page session. Every switch then crosses that gap: on 2026-12-09 (sugarfree) the player froze 6.1s
-                // going onto such a backup and 29.9s coming back to main when it was held, until a reload. Compared on the
-                // newest segment of each, because main's MEDIA-SEQUENCE stands still through an ad while a backup's moves on.
-                const mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
-                const backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
-                const numberedAhead = !numberedBehind && !edgeBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
+                const continuityIssue = getBackupContinuityIssue(textStr, backupM3u8, streamInfo, backupPlayerType, EarlyAdRelease);
                 // If we are still on main, switching to an all-ad last resort cannot provide a picture.
                 // Keep its session for rechecks and search again at the existing bounded cadence.
                 const contaminatedLastResort = backupCommitHasAds && !/^#EXTINF:[^\r\n]*,live/m.test(backupM3u8)
-                    && !streamInfo.LastCommittedBackupPlayerType
+                    && !streamInfo.ActiveBackupPlayerType
                     && !isDoingMinimalRequests && (streamInfo.MainHeldRetryAt > 0 || backupCommitReason === 'last resort' || backupCommitReason === 'last type tried, no fallback fetched');
-                if (contaminatedLastResort || numberedBehind || edgeBehind || numberedAhead) {
-                    if (contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
+                if (contaminatedLastResort || continuityIssue) {
+                    if (contaminatedLastResort && !continuityIssue && !streamInfo.BreakCommitNotes.has('mainheld-contaminated')) {
                         streamInfo.BreakCommitNotes.add('mainheld-contaminated');
                         console.log('[AD DEBUG] Holding main — last-resort backup also carries ads; rechecking saved sessions and retrying within 10s');
-                    } else if (!contaminatedLastResort && !streamInfo.BreakCommitNotes.has('mainheld')) {
+                    } else if (continuityIssue && !streamInfo.BreakCommitNotes.has('mainheld')) {
                         streamInfo.BreakCommitNotes.add('mainheld');
                         console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup '
-                            + (numberedBehind
-                                ? 'is a separate session numbered from segment ' + backupSeqNow + ', main is at ' + mainSeqNow + ', and a player switched to it would wait for segments it already has'
-                                : numberedAhead
-                                    ? 'is numbered far ahead of main (its newest segment #' + backupEndNow + ', main\'s #' + mainEndNow + '), and a player switched to it and back would wait for segments it already has'
-                                    : 'runs ' + (edgeBehindMs / 1000).toFixed(1) + 's behind main (newest segment dated that much earlier), and the player would skip that much of the stream when main returns')
+                            + continuityIssue
                             + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
                     }
                     streamInfo.MainHeldForAdsAt = Date.now();
-                    streamInfo.MainHeldRetryAt = contaminatedLastResort ? Date.now() + lastResortHoldMs : 0;
+                    streamInfo.MainHeldRetryAt = Date.now() + (continuityIssue ? continuityRetryMs : lastResortHoldMs);
                     streamInfo.AllBackupsAdLadenAt = 0;// the backup hold and its recheck would only offer such sessions again
                     streamInfo.ActiveBackupPlayerType = null;// the banner and later commits must not name a backup no longer served
                     streamInfo.LastServedBackupM3u8 = null;// nor may the release log describe a switch from one
@@ -3342,8 +3361,16 @@
                     backupCommitHasAds = false;
                 }
             }
+            if (!backupM3u8 && sawIncompatibleClean && streamInfo.IsShowingAd && !streamInfo.MainHeldForAdsAt) {
+                streamInfo.MainHeldForAdsAt = Date.now();
+                streamInfo.MainHeldRetryAt = Date.now() + continuityRetryMs;
+                streamInfo.AllBackupsAdLadenAt = 0;
+                streamInfo.ActiveBackupPlayerType = null;
+                streamInfo.LastServedBackupM3u8 = null;
+            }
             if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; streamInfo.MainHeldRetryAt = 0; }
             if (heldServedType && backupM3u8 && backupPlayerType === heldServedType) {
+                heldRecheck.sessions.delete(heldServedType);
                 streamInfo.BackupEncodingsM3U8Cache[heldServedType] = heldServedMaster;// the polls that follow fetch it on this session
             } else if (heldServedType) {
                 // Refused by the numbering check: its ad is over now, so left in the cache it would be the next search's
@@ -3640,7 +3667,7 @@
                 // Which backup carried the break and what finding it cost, so the summary does not have to be pieced
                 // together from the search lines above it. Read before the teardown clears LoggedBackupAdsByType.
                 const breakSummary = '; ' + (streamInfo.MainHeldForAdsAt > 0// main held at the end: its ad was blanked, whatever was served before
-                    ? 'ended on main with its ad blanked (' + (streamInfo.MainHeldRetryAt > 0 ? 'no clean backup found' : 'no backup in step with it') + (streamInfo.LastCommittedBackupPlayerType ? '; ' + streamInfo.LastCommittedBackupPlayerType + ' served before that' : '') + ')'
+                    ? 'ended on main with its ad blanked (' + (streamInfo.MainHeldRetryAt > 0 ? 'no compatible clean backup found' : 'no backup in step with it') + (streamInfo.LastCommittedBackupPlayerType ? '; ' + streamInfo.LastCommittedBackupPlayerType + ' served before that' : '') + ')'
                     : streamInfo.LastCommittedBackupPlayerType ? 'served from ' + streamInfo.LastCommittedBackupPlayerType + (streamInfo.BreakCommitNotes.has('mainheld') ? ' (main held for part of it)' : '') : 'no backup committed')
                     + ', ' + (streamInfo.LoggedBackupAdsByType ? streamInfo.LoggedBackupAdsByType.size : 0) + ' backup type(s) had ads, '
                     + streamInfo.BreakTokenFetches + ' fresh token(s)';
@@ -3651,6 +3678,7 @@
                     const heldAt = (t) => (streamInfo.AdBreakStartedAt ? ((t - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's' : '?');
                     console.log('[AD DEBUG] Held sessions: rechecked ad-laden backups ' + held.checks + ' time(s) during the hold; '
                         + (held.adFree > 0 ? held.adFree + ' with the ad over, first at ' + heldAt(held.firstAdFreeAt) : 'none with the ad over')
+                        + (held.rejectedContinuity ? '; ' + held.rejectedContinuity + ' clean confirmation(s) rejected for continuity' : '')
                         + (held.selectedAt ? '; ' + held.selectedType + ' served from ' + heldAt(held.selectedAt) : ''));
                 }
                 if (streamInfo.TotalAllStrippedPolls > 0) {
