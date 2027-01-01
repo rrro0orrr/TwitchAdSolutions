@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 231;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 232;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -631,6 +631,16 @@ twitch-videoad.js text/javascript
                 twitchWorkers.length = 0;
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
+                    if (e.data.key === 'StreamChannel') {
+                        if (twitchWorkers[0] === this) updateStreamChannel(e.data.channelName);
+                        return;
+                    }
+                    // An earlier channel's in-flight poll can finish after navigation, even on the same worker.
+                    if (e.data.channelName) {
+                        if (twitchWorkers[0] !== this) { return; }
+                        if (!playerBufferState.streamChannel) updateStreamChannel(e.data.channelName);
+                        if (e.data.channelName !== playerBufferState.streamChannel) { return; }
+                    }
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
@@ -665,7 +675,9 @@ twitch-videoad.js text/javascript
                         const ev = getPlayerVideoElement();
                         const t0 = ev ? ev.currentTime : NaN;
                         const reloadAt0 = playerBufferState.lastReloadAt;
+                        const streamEpoch = playerBufferState.streamEpoch;
                         setTimeout(() => {
+                            if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                             const v = getPlayerVideoElement();
                             if (!v) { console.log('[AD DEBUG] Early release outcome: no player video element after 3s'); return; }
                             // A reload inside the window resets the playhead, so the difference would measure the reload, not the release.
@@ -694,7 +706,9 @@ twitch-videoad.js text/javascript
                         const readFrames = (el) => { try { return el && typeof el.getVideoPlaybackQuality === 'function' ? Number(el.getVideoPlaybackQuality().totalVideoFrames) : NaN; } catch { return NaN; } };
                         const f0 = isDocumentHidden() ? NaN : readFrames(ev);
                         const reloadAt0 = playerBufferState.lastReloadAt;
+                        const streamEpoch = playerBufferState.streamEpoch;
                         setTimeout(() => {
+                            if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                             if (playerBufferState.lastReloadAt !== reloadAt0) { console.log('[AD DEBUG] Skipped-reload check: the player was reloaded by something else meanwhile'); return; }
                             const v = getPlayerVideoElement();
                             const advanced = (v && v === ev && Number.isFinite(t0)) ? v.currentTime - t0 : NaN;
@@ -738,6 +752,7 @@ twitch-videoad.js text/javascript
                                     const reloadAt1 = playerBufferState.lastReloadAt;
                                     const f1 = isDocumentHidden() ? NaN : readFrames(v);
                                     setTimeout(() => {
+                                        if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                                         if (playerBufferState.lastReloadAt !== reloadAt1) { console.log('[AD DEBUG] Skipped-reload gap seek: the player was reloaded by something else meanwhile'); return; }
                                         const v2 = getPlayerVideoElement();
                                         const what = 'Skipped-reload ' + (gap.how === 'gap' ? 'gap seek' : 'decoder nudge');
@@ -910,6 +925,7 @@ twitch-videoad.js text/javascript
         const realFetch = fetch;
         // A throw while processing a playlist serves it unmodified instead of hanging the request.
         let playlistProcessingFailures = 0;
+        let lastMasterChannel = null;
         const servePlaylistUnmodified = function(err, response, resolve, reject) {
             if (err && err.name === 'AbortError') { reject(err); return; }// the player aborted: not a processing failure
             playlistProcessingFailures++;
@@ -962,6 +978,10 @@ twitch-videoad.js text/javascript
                     V2API = url.includes('/api/v2/');
                     const parsedUrl = new URL(url);
                     const channelName = parsedUrl.pathname.match(/([^\/]+)(?=\.\w+$)/)?.[0];
+                    if (channelName && channelName !== lastMasterChannel) {
+                        lastMasterChannel = channelName;
+                        postMessage({ key: 'StreamChannel', channelName });
+                    }
                     if (ForceAccessTokenPlayerType) {
                         // parent_domains is used to determine if the player is embeded and stripping it gets rid of fake ads
                         parsedUrl.searchParams.delete('parent_domains');
@@ -1307,7 +1327,7 @@ twitch-videoad.js text/javascript
         if (!streamInfo.EarlyReleasedSources.has(source)) {
             streamInfo.EarlyReleasedSources.add(source);
             console.log('[AD DEBUG] Early release (EarlyAdRelease): dropped ' + rel.dropped + ' held segment(s) from the ' + (source === 'main' ? 'main' : source + ' backup') + ' playlist, ' + rel.trailingLive + ' live segment(s) now first; MEDIA-SEQUENCE ' + rel.fromSeq + ' -> ' + rel.toSeq);
-            postMessage({ key: 'EarlyAdRelease', source: source });
+            postMessage({ key: 'EarlyAdRelease', channelName: streamInfo.ChannelName, source: source });
         }
         return rel.text;
     }
@@ -2434,7 +2454,7 @@ twitch-videoad.js text/javascript
                     : ' ad(s), no declared duration';
                 console.log('[AD DEBUG] Ad detected — type: ' + (streamInfo.IsMidroll ? 'midroll' : 'preroll') + ', channel: ' + streamInfo.ChannelName + ', pod: ' + podLength + podInfo + ', signifiers: ' + getMatchedAdSignifiers(textStr).join(', '));
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: false
@@ -2552,7 +2572,7 @@ twitch-videoad.js text/javascript
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
                 postMessage({
-                    key: 'ReloadPlayer'
+                    key: 'ReloadPlayer', channelName: streamInfo.ChannelName
                 });
             }
             // Sticky CSAI fast path: if a prior poll in THIS break already confirmed the break
@@ -2613,10 +2633,10 @@ twitch-videoad.js text/javascript
                     const stickyReason = stickyRecoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
                     streamInfo.EarlyReloadSentAt = Date.now();
                     console.log('[AD DEBUG] Early reload triggered (sticky path) — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + stickyReason + ' [' + streamInfo.EarlyReloadCount + '/' + stickyMaxEarlyReloads + ']');
-                    postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                    postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
                 }
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -2649,7 +2669,7 @@ twitch-videoad.js text/javascript
                     textStr = stripAdSegments(textStr, false, streamInfo);
                 }
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -3368,7 +3388,7 @@ twitch-videoad.js text/javascript
                 const reason = recoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
                 streamInfo.EarlyReloadSentAt = Date.now();
                 console.log('[AD DEBUG] Early reload triggered — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + reason + ' [' + streamInfo.EarlyReloadCount + '/' + maxEarlyReloads + ']');
-                postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
             }
         } else if (streamInfo.IsShowingAd) {
             // EarlyAdRelease: every poll of the break served from here, not only the marker-carrying
@@ -3607,7 +3627,7 @@ twitch-videoad.js text/javascript
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
+                        postMessage({ key: 'EarlyReleaseReloadSkipped', channelName: streamInfo.ChannelName, backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
                     } else if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
                         // On HEVC/AV1 the codec swap's AVC master is what this reload undoes (and why the skip
@@ -3619,14 +3639,14 @@ twitch-videoad.js text/javascript
                         streamInfo.LastPlayerReload = Date.now();
                         if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
                         streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                        postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
                     } else if (wasUsingModifiedM3U8) {
                         // Soft reload back onto the original master; clearing the flag alone kept the AVC downgrade.
                         console.log('[AD DEBUG] End-of-break reload: restoring the original master (HEVC/AV1 variants were swapped for AVC during the break)');
                         streamInfo.LastPlayerReload = Date.now();
                         if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
                         streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer' });
+                        postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName });
                     }
                 } else {
                 // Auto-escalate cooldown: if 3+ reloads in last 5 min, triple the cooldown
@@ -3659,25 +3679,25 @@ twitch-videoad.js text/javascript
                     // Always hard: only stripped breaks reach this branch, and their injection must be flushed.
                     const reloadKind = 'early';
                     postMessage({
-                        key: 'ReloadPlayer',
+                        key: 'ReloadPlayer', channelName: streamInfo.ChannelName,
                         kind: reloadKind
                     });
                 } else if (reloadSkippedAfterRelease) {
                     console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
+                    postMessage({ key: 'EarlyReleaseReloadSkipped', channelName: streamInfo.ChannelName, backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
                 } else {
                     if (tooSoonSinceLastReload) {
                         console.log('[AD DEBUG] Skipping reload — last reload was ' + ((Date.now() - streamInfo.LastPlayerReload) / 1000).toFixed(0) + 's ago (cooldown: ' + effectiveCooldown + 's' + (recentReloads >= 3 ? ', auto-escalated from ' + recentReloads + ' reloads in 5min' : '') + ')');
                     }
                     postMessage({
-                        key: 'PauseResumePlayer'
+                        key: 'PauseResumePlayer', channelName: streamInfo.ChannelName
                     });
                 }
                 }// end else (non-CSAI path)
             }
         }
         postMessage({
-            key: 'UpdateAdBlockBanner',
+            key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
             isMidroll: streamInfo.IsMidroll,
             hasAds: streamInfo.IsShowingAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -3857,6 +3877,8 @@ twitch-videoad.js text/javascript
     }
     const playerBufferState = {
         channelName: null,
+        streamChannel: null,// channel announced by the current worker master request
+        streamEpoch: 0,// invalidates delayed recovery checks on navigation, including A -> B -> A
         stallFirstAt: 0,// When the current run of frozen stall-check ticks began (numSame went 0 -> 1); see PlayerBufferingMinStallMs
         ivsCrashTimes: [],// IVS WASM crash timestamps, 60s rolling window — survives reloads, unlike the per-worker `crashed` flag
         gapJumpLastPosition: -1,// Playhead at the previous tick; -1 is the post-seek reset sentinel
@@ -4927,6 +4949,30 @@ twitch-videoad.js text/javascript
             return 'decode state unreadable';
         }
     }
+    // A channel change is not an ad-end event. Discard the abandoned break and its recovery window.
+    function updateStreamChannel(channelName) {
+        if (!channelName || channelName === playerBufferState.streamChannel) { return; }
+        const previous = playerBufferState.streamChannel;
+        playerBufferState.streamChannel = channelName;
+        playerBufferState.streamEpoch++;
+        if (!previous) { return; }
+        if (playerBufferState.inAdBreak) {
+            console.log('[AD DEBUG] Ad break interrupted by channel change (' + previous + ' -> ' + channelName + ') - clearing old playback state');
+        }
+        Object.assign(playerBufferState, {
+            inAdBreak: false, allBackupsAdLaden: false, loggedAdLadenStallSkip: false,
+            adBreakSeenAt: 0, adBreakEndedAt: 0, adStallMs: 0, adReloadMs: 0, adHiddenMs: 0,
+            adStallLastT: -1, adStallLastAt: 0, adStallEl: null, adStallSince: 0,
+            adStallOnsetLogged: false, adStallEdges: 0, adBreakHeight: 0, adHeightChanges: 0,
+            inAdNudges: 0, gapJumpLastPosition: -1, gapJumpStuckTicks: 0,
+            reloadSkippedAt: 0, wedgePrevInAdBreak: false, wedgeEvalsRemaining: 0,
+            lastBackupSwitchAt: 0, loggedBannerNotLive: false,
+            hasStreamStarted: false, position: 0, numSame: 0, fixAttempts: 0,
+            recoveryReloadUsed: false, userPauseIntent: false, loggedPauseIntent: false, positionBaselineStale: true
+        });
+        isActivelyStrippingAds = false;
+        updateAdblockBanner({ hasAds: false, isStrippingAdSegments: false });
+    }
     // Called on the main thread's break-start and break-end edges: resets the per-break state at the start and
     // logs the stall total at the end. Main scope; never throws.
     function logAdBreakStall(hasAds) {
@@ -4983,7 +5029,8 @@ twitch-videoad.js text/javascript
     let avCheckUnsupportedLogged = false;
     function logAvOffset(label, delayMs) {
         try {
-            if (delayMs > 0) { setTimeout(() => logAvOffset(label, 0), delayMs); return; }
+            const streamEpoch = playerBufferState.streamEpoch;
+            if (delayMs > 0) { setTimeout(() => { if (playerBufferState.streamEpoch === streamEpoch) logAvOffset(label, 0); }, delayMs); return; }
             const head = '[AD DEBUG] A/V check (' + label + '): ';
             const v = getPlayerVideoElement();
             if (!v) { console.log(head + 'no player video element'); return; }
@@ -5001,6 +5048,7 @@ twitch-videoad.js text/javascript
             const finish = () => {
                 if (done) { return; }
                 done = true;
+                if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                 try {
                     if (diffs.length < 3) {
                         console.log(head + 'only ' + diffs.length + ' frame(s) presented in 1.5s (picture frozen?), playhead ' + (Number(v.currentTime) || 0).toFixed(1) + 's, readyState ' + v.readyState);
@@ -5014,7 +5062,7 @@ twitch-videoad.js text/javascript
                 } catch {}
             };
             const onFrame = (now, meta) => {
-                if (done) { return; }
+                if (done || playerBufferState.streamEpoch !== streamEpoch) { return; }
                 try {
                     if (meta && Number.isFinite(meta.mediaTime)) { diffs.push(v.currentTime - meta.mediaTime); }
                     if (diffs.length >= 12) { finish(); return; }
@@ -5037,8 +5085,10 @@ twitch-videoad.js text/javascript
             const t0 = ev ? ev.currentTime : NaN;
             const f0 = isDocumentHidden() ? NaN : readFrames(ev);
             const reloadAt0 = playerBufferState.lastReloadAt;
+            const streamEpoch = playerBufferState.streamEpoch;
             setTimeout(() => {
                 try {
+                    if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                     const v = getPlayerVideoElement();
                     if (!v) { console.log('[AD DEBUG] ' + label + ' outcome: no video element'); return; }
                     // A reload can keep the element (iosSoftReload): a playhead diff across it measures the reload.

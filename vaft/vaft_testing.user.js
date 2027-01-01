@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.0.105
+// @version      715.0.106
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 820;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 821;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -712,6 +712,16 @@
                 twitchWorkers.length = 0;
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
+                    if (e.data.key === 'StreamChannel') {
+                        if (twitchWorkers[0] === this) updateStreamChannel(e.data.channelName);
+                        return;
+                    }
+                    // An earlier channel's in-flight poll can finish after navigation, even on the same worker.
+                    if (e.data.channelName) {
+                        if (twitchWorkers[0] !== this) { return; }
+                        if (!playerBufferState.streamChannel) updateStreamChannel(e.data.channelName);
+                        if (e.data.channelName !== playerBufferState.streamChannel) { return; }
+                    }
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
@@ -746,7 +756,9 @@
                         const ev = getPlayerVideoElement();
                         const t0 = ev ? ev.currentTime : NaN;
                         const reloadAt0 = playerBufferState.lastReloadAt;
+                        const streamEpoch = playerBufferState.streamEpoch;
                         setTimeout(() => {
+                            if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                             const v = getPlayerVideoElement();
                             if (!v) { console.log('[AD DEBUG] Early release outcome: no player video element after 3s'); return; }
                             // A reload inside the window resets the playhead, so the difference would measure the reload, not the release.
@@ -775,7 +787,9 @@
                         const readFrames = (el) => { try { return el && typeof el.getVideoPlaybackQuality === 'function' ? Number(el.getVideoPlaybackQuality().totalVideoFrames) : NaN; } catch { return NaN; } };
                         const f0 = isDocumentHidden() ? NaN : readFrames(ev);
                         const reloadAt0 = playerBufferState.lastReloadAt;
+                        const streamEpoch = playerBufferState.streamEpoch;
                         setTimeout(() => {
+                            if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                             if (playerBufferState.lastReloadAt !== reloadAt0) { console.log('[AD DEBUG] Skipped-reload check: the player was reloaded by something else meanwhile'); return; }
                             const v = getPlayerVideoElement();
                             const advanced = (v && v === ev && Number.isFinite(t0)) ? v.currentTime - t0 : NaN;
@@ -819,6 +833,7 @@
                                     const reloadAt1 = playerBufferState.lastReloadAt;
                                     const f1 = isDocumentHidden() ? NaN : readFrames(v);
                                     setTimeout(() => {
+                                        if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                                         if (playerBufferState.lastReloadAt !== reloadAt1) { console.log('[AD DEBUG] Skipped-reload gap seek: the player was reloaded by something else meanwhile'); return; }
                                         const v2 = getPlayerVideoElement();
                                         const what = 'Skipped-reload ' + (gap.how === 'gap' ? 'gap seek' : 'decoder nudge');
@@ -1002,6 +1017,7 @@
         // failing the request. Counter-deduped (first, then every 30th with the total), since a
         // throw that recurs does so on every poll. (rrro0orrr/TwitchAdSolutions 828c5b5, f34b7d2.)
         let playlistProcessingFailures = 0;
+        let lastMasterChannel = null;
         const servePlaylistUnmodified = function(err, response, resolve, reject) {
             // The player aborting its own request (quality switch, reload) errors the body read too.
             // That is not a processing failure: reject with it, as a plain fetch would, and log nothing.
@@ -1073,6 +1089,10 @@
                     V2API = url.includes('/api/v2/');
                     const parsedUrl = new URL(url);
                     const channelName = parsedUrl.pathname.match(/([^\/]+)(?=\.\w+$)/)?.[0];
+                    if (channelName && channelName !== lastMasterChannel) {
+                        lastMasterChannel = channelName;
+                        postMessage({ key: 'StreamChannel', channelName });
+                    }
                     if (ForceAccessTokenPlayerType) {
                         // parent_domains is used to determine if the player is embeded and stripping it gets rid of fake ads
                         parsedUrl.searchParams.delete('parent_domains');
@@ -1405,7 +1425,7 @@
         if (!streamInfo.EarlyReleasedSources.has(source)) {
             streamInfo.EarlyReleasedSources.add(source);
             console.log('[AD DEBUG] Early release (EarlyAdRelease): dropped ' + rel.dropped + ' held segment(s) from the ' + (source === 'main' ? 'main' : source + ' backup') + ' playlist, ' + rel.trailingLive + ' live segment(s) now first; MEDIA-SEQUENCE ' + rel.fromSeq + ' -> ' + rel.toSeq);
-            postMessage({ key: 'EarlyAdRelease', source: source });
+            postMessage({ key: 'EarlyAdRelease', channelName: streamInfo.ChannelName, source: source });
         }
         return rel.text;
     }
@@ -2625,7 +2645,7 @@
                     : ' ad(s), no declared duration';
                 console.log('[AD DEBUG] Ad detected — type: ' + (streamInfo.IsMidroll ? 'midroll' : 'preroll') + ', channel: ' + streamInfo.ChannelName + ', pod: ' + podLength + podInfo + ', signifiers: ' + getMatchedAdSignifiers(textStr).join(', '));
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: false
@@ -2747,7 +2767,7 @@
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
                 postMessage({
-                    key: 'ReloadPlayer'
+                    key: 'ReloadPlayer', channelName: streamInfo.ChannelName
                 });
             }
             // Sticky CSAI fast path: if a prior poll in THIS break already confirmed the break
@@ -2810,10 +2830,10 @@
                     const stickyReason = stickyRecoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
                     streamInfo.EarlyReloadSentAt = Date.now();
                     console.log('[AD DEBUG] Early reload triggered (sticky path) — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + stickyReason + ' [' + streamInfo.EarlyReloadCount + '/' + stickyMaxEarlyReloads + ']');
-                    postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                    postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
                 }
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -2846,7 +2866,7 @@
                     textStr = stripAdSegments(textStr, false, streamInfo, isEnhanced);
                 }
                 postMessage({
-                    key: 'UpdateAdBlockBanner',
+                    key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -3536,7 +3556,7 @@
                     streamInfo.IsUsingModifiedM3U8 = true;
                     streamInfo.LastPlayerReload = Date.now();
                     postMessage({
-                        key: 'ReloadPlayer'
+                        key: 'ReloadPlayer', channelName: streamInfo.ChannelName
                     });
                 }
             }
@@ -3601,7 +3621,7 @@
                 const reason = recoveryThin ? ' (thin recovery cache: ' + (streamInfo.RecoverySegments?.length || 0) + ' segments)' : '';
                 streamInfo.EarlyReloadSentAt = Date.now();
                 console.log('[AD DEBUG] Early reload triggered — ' + streamInfo.ConsecutiveAllStrippedPolls + ' consecutive all-stripped polls' + reason + ' [' + streamInfo.EarlyReloadCount + '/' + maxEarlyReloads + ']');
-                postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
             }
         } else if (streamInfo.IsShowingAd) {
             // EarlyAdRelease: every poll of the break served from here, not only the marker-carrying
@@ -3846,7 +3866,7 @@
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
+                        postMessage({ key: 'EarlyReleaseReloadSkipped', channelName: streamInfo.ChannelName, backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
                     } else if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
                         // On HEVC/AV1 the codec swap's AVC master is what this reload undoes (and why the skip
@@ -3858,7 +3878,7 @@
                         streamInfo.LastPlayerReload = Date.now();
                         if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
                         streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                        postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName, kind: 'early' });
                     } else if (wasUsingModifiedM3U8) {
                         // No backup was committed, so nothing above reloads -- and clearing the flag
                         // alone left the player on the AVC-substituted variants until some unrelated
@@ -3870,7 +3890,7 @@
                         streamInfo.LastPlayerReload = Date.now();
                         if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
                         streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer' });
+                        postMessage({ key: 'ReloadPlayer', channelName: streamInfo.ChannelName });
                     }
                 } else {
                 // Skip end-of-break reload when cycle rescue handled the break cleanly:
@@ -3902,25 +3922,25 @@
                     streamInfo.IsUsingModifiedM3U8 = false;
                     streamInfo.LastPlayerReload = Date.now();
                     postMessage({
-                        key: 'ReloadPlayer',
+                        key: 'ReloadPlayer', channelName: streamInfo.ChannelName,
                         kind: reloadKind
                     });
                 } else if (reloadSkippedAfterRelease) {
                     console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
-                    postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
+                    postMessage({ key: 'EarlyReleaseReloadSkipped', channelName: streamInfo.ChannelName, backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
                 } else {
                     if (tooSoonSinceLastReload) {
                         console.log('[AD DEBUG] Skipping reload — last reload was ' + ((Date.now() - streamInfo.LastPlayerReload) / 1000).toFixed(0) + 's ago (cooldown: ' + effectiveCooldown + 's' + (recentReloads >= 3 ? ', auto-escalated from ' + recentReloads + ' reloads in 5min' : '') + ')');
                     }
                     postMessage({
-                        key: 'PauseResumePlayer'
+                        key: 'PauseResumePlayer', channelName: streamInfo.ChannelName
                     });
                 }
                 }// end else (non-CSAI path)
             }
         }
         postMessage({
-            key: 'UpdateAdBlockBanner',
+            key: 'UpdateAdBlockBanner', channelName: streamInfo.ChannelName,
             isMidroll: streamInfo.IsMidroll,
             hasAds: streamInfo.IsShowingAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -4100,6 +4120,8 @@
     }
     const playerBufferState = {
         channelName: null,
+        streamChannel: null,// channel announced by the current worker master request
+        streamEpoch: 0,// invalidates delayed recovery checks on navigation, including A -> B -> A
         stallFirstAt: 0,// When the current run of frozen stall-check ticks began (numSame went 0 -> 1); see PlayerBufferingMinStallMs
         ivsCrashTimes: [],// IVS WASM crash timestamps, 60s rolling window — survives reloads, unlike the per-worker `crashed` flag
         gapJumpLastPosition: -1,// Playhead at the previous tick; -1 is the post-seek reset sentinel
@@ -5193,6 +5215,30 @@
             return 'decode state unreadable';
         }
     }
+    // A channel change is not an ad-end event. Discard the abandoned break and its recovery window.
+    function updateStreamChannel(channelName) {
+        if (!channelName || channelName === playerBufferState.streamChannel) { return; }
+        const previous = playerBufferState.streamChannel;
+        playerBufferState.streamChannel = channelName;
+        playerBufferState.streamEpoch++;
+        if (!previous) { return; }
+        if (playerBufferState.inAdBreak) {
+            console.log('[AD DEBUG] Ad break interrupted by channel change (' + previous + ' -> ' + channelName + ') - clearing old playback state');
+        }
+        Object.assign(playerBufferState, {
+            inAdBreak: false, allBackupsAdLaden: false, loggedAdLadenStallSkip: false,
+            adBreakSeenAt: 0, adBreakEndedAt: 0, adStallMs: 0, adReloadMs: 0, adHiddenMs: 0,
+            adStallLastT: -1, adStallLastAt: 0, adStallEl: null, adStallSince: 0,
+            adStallOnsetLogged: false, adStallEdges: 0, adBreakHeight: 0, adHeightChanges: 0,
+            inAdNudges: 0, gapJumpLastPosition: -1, gapJumpStuckTicks: 0,
+            reloadSkippedAt: 0, wedgePrevInAdBreak: false, wedgeEvalsRemaining: 0,
+            lastBackupSwitchAt: 0, loggedBannerNotLive: false,
+            hasStreamStarted: false, position: 0, numSame: 0, fixAttempts: 0,
+            recoveryReloadUsed: false, userPauseIntent: false, loggedPauseIntent: false, positionBaselineStale: true
+        });
+        isActivelyStrippingAds = false;
+        updateAdblockBanner({ hasAds: false, isStrippingAdSegments: false });
+    }
     // Called on the main thread's break-start and break-end edges: resets the per-break state at the start and
     // logs the stall total at the end. Main scope; never throws.
     function logAdBreakStall(hasAds) {
@@ -5249,7 +5295,8 @@
     let avCheckUnsupportedLogged = false;
     function logAvOffset(label, delayMs) {
         try {
-            if (delayMs > 0) { setTimeout(() => logAvOffset(label, 0), delayMs); return; }
+            const streamEpoch = playerBufferState.streamEpoch;
+            if (delayMs > 0) { setTimeout(() => { if (playerBufferState.streamEpoch === streamEpoch) logAvOffset(label, 0); }, delayMs); return; }
             const head = '[AD DEBUG] A/V check (' + label + '): ';
             const v = getPlayerVideoElement();
             if (!v) { console.log(head + 'no player video element'); return; }
@@ -5267,6 +5314,7 @@
             const finish = () => {
                 if (done) { return; }
                 done = true;
+                if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                 try {
                     if (diffs.length < 3) {
                         console.log(head + 'only ' + diffs.length + ' frame(s) presented in 1.5s (picture frozen?), playhead ' + (Number(v.currentTime) || 0).toFixed(1) + 's, readyState ' + v.readyState);
@@ -5280,7 +5328,7 @@
                 } catch {}
             };
             const onFrame = (now, meta) => {
-                if (done) { return; }
+                if (done || playerBufferState.streamEpoch !== streamEpoch) { return; }
                 try {
                     if (meta && Number.isFinite(meta.mediaTime)) { diffs.push(v.currentTime - meta.mediaTime); }
                     if (diffs.length >= 12) { finish(); return; }
@@ -5303,8 +5351,10 @@
             const t0 = ev ? ev.currentTime : NaN;
             const f0 = isDocumentHidden() ? NaN : readFrames(ev);
             const reloadAt0 = playerBufferState.lastReloadAt;
+            const streamEpoch = playerBufferState.streamEpoch;
             setTimeout(() => {
                 try {
+                    if (playerBufferState.streamEpoch !== streamEpoch) { return; }
                     const v = getPlayerVideoElement();
                     if (!v) { console.log('[AD DEBUG] ' + label + ' outcome: no video element'); return; }
                     // A reload can keep the element (iosSoftReload): a playhead diff across it measures the reload.

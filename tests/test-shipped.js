@@ -4832,14 +4832,14 @@ function restoreOriginalMaster() {
         check(file + ': a no-strip break on the swapped master reloads (soft) back onto the original', () => {
             const r = branch(file)({ IsUsingModifiedM3U8: true, LastCommittedBackupPlayerType: null });
             assert.strictEqual(r.si.IsUsingModifiedM3U8, false);
-            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer' }], 'expected one soft reload, got ' + JSON.stringify(r.posted));
+            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined }], 'expected one soft reload, got ' + JSON.stringify(r.posted));
             assert.ok(r.logged.some((l) => l.includes('reload follows (restoring the original master)')), 'the log must say a reload follows');
             assert.ok(!r.logged.some((l) => l.includes('without player action')), 'the log claims no player action before a reload');
             assert.ok(r.si.LastPlayerReload > 0 && r.si.ReloadTimestamps.length === 1, 'reload not recorded for the cooldown');
         });
         check(file + ': a committed backup still gets its one hard reload, not two', () => {
             const r = branch(file)({ IsUsingModifiedM3U8: true, LastCommittedBackupPlayerType: 'popout' });
-            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', kind: 'early' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined, kind: 'early' }]);
         });
         check(file + ': a plain no-strip break with no swap and no backup does nothing', () => {
             const r = branch(file)({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: null });
@@ -5626,6 +5626,7 @@ function recoveryDiagnostics() {
             frames += o.decoded === undefined ? 180 : o.decoded;
             if (o.hidden1 !== undefined) { hidden = o.hidden1; }
             if (o.noElement) { cur = null; }
+            if (o.channelChange) { pbs.streamEpoch = 2; }
             timer();
             return { logs, delay };
         };
@@ -5645,6 +5646,7 @@ function recoveryDiagnostics() {
             assert.ok(!outcome({ hidden0: true, hidden1: false }).logs[0].includes('frames'));
             assert.ok(!outcome({ hidden1: true }).logs[0].includes('frames'));
             assert.deepStrictEqual(outcome({ noElement: true }).logs, ['[AD DEBUG] Test outcome: no video element']);
+            assert.deepStrictEqual(outcome({ channelChange: true, newElement: true }).logs, [], 'do not report a different channel as the recovery outcome');
         });
         const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
         check(file + ': describeBufferedForLog lists the ranges and the playhead, and never throws', () => {
@@ -6364,13 +6366,13 @@ function lastResortHold() {
         });
         check(file + ': otherwise the thin-cache early reload still fires', () => {
             const r = earlyReload(0, 1);
-            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', kind: 'early' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined, kind: 'early' }]);
         });
         check(file + ': no early reload within 3s of a reload (the HEVC/AV1 codec swap), logged once; it fires after', () => {
             const soon = earlyReload(0, 3, 500);
             assert.deepStrictEqual(soon.posted, []);
             assert.deepStrictEqual(soon.logs.filter((l) => /reloaded 0\.\ds ago, so this all-stripped poll is that reload settling/.test(l)).length, 1, soon.logs.join(' | '));
-            assert.deepStrictEqual(earlyReload(0, 1, 3500).posted, [{ key: 'ReloadPlayer', kind: 'early' }], 'a real freeze still gets it after the 3s');
+            assert.deepStrictEqual(earlyReload(0, 1, 3500).posted, [{ key: 'ReloadPlayer', channelName: undefined, kind: 'early' }], 'a real freeze still gets it after the 3s');
             // With every backup ad-laden, that hold's own skip line stands and this one stays quiet.
             assert.ok(!earlyReload(Date.now(), 1, 500).logs.some((l) => /reload settling/.test(l)));
             const src = fnSrc(file);
@@ -6383,7 +6385,7 @@ function lastResortHold() {
             // Poll N sent early reload #1 (2s ago); poll N+1 stamped LastPlayerReload from it (0.1s ago), saw
             // "still ads" and cleared EarlyReloadTriggered. Before 68.5.95 #2 fired here, and it still must.
             const own = earlyReload(0, 1, 100, { EarlyReloadSentAt: Date.now() - 2000, EarlyReloadCount: 1 });
-            assert.deepStrictEqual(own.posted, [{ key: 'ReloadPlayer', kind: 'early' }], own.logs.join(' | '));
+            assert.deepStrictEqual(own.posted, [{ key: 'ReloadPlayer', channelName: undefined, kind: 'early' }], own.logs.join(' | '));
             // A search can delay the stamping poll: still ours at 4.9s.
             assert.strictEqual(earlyReload(0, 1, 100, { EarlyReloadSentAt: Date.now() - 4900, EarlyReloadCount: 1 }).posted.length, 1);
             // A reload stamped well after our early reload (a main-thread reload) is not ours, and holds it.
@@ -6471,11 +6473,20 @@ function adLadenStallReload() {
             v.currentTime = reloadInWindow ? 87 : 103;
             if (reloadInWindow) { state.lastReloadAt = 6; }
             Object.assign(v, o.after || {});
+            if (o.channelChange) { state.streamEpoch = 2; }
             timer();
             if (o.full) { return { logs: logs.join('\n'), outcomes, v, avChecks }; }
             return logs.join('\n');
         };
         const gapAfter = { currentTime: 100.1, readyState: 1, buffered: { length: 2, start: (i) => [90, 126.47][i], end: (i) => [100.5, 150][i] } };
+        check(file + ': the early-release seek cannot apply to a different channel', () => {
+            for (const ff of VAFT) {
+                const r = runOutcome(false, { file: ff, full: true, after: gapAfter, channelChange: true });
+                assert.strictEqual(r.v.currentTime, 100.1);
+                assert.deepStrictEqual(r.outcomes, []);
+                assert.strictEqual(r.logs, '');
+            }
+        });
         // The release pair carries the same block, so run it on all four files.
         check(file + ': a release frozen in a buffer gap is seeked past at the 3s outcome (all four files)', () => {
             for (const ff of VAFT) {
@@ -6620,7 +6631,7 @@ function sameCodecBackup() {
             const labelled = '#EXTM3U\n#EXTINF:2.000,DCM|1\nhttps://backup.example/ad1.ts\n#EXTINF:2.000,live\nhttps://backup.example/live1.ts';
             for (const backup of [marked, labelled]) {
                 const r = decideRun({ backup });
-                assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer' }]);
+                assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined }]);
                 assert.ok(!r.sameCodecServed && r.stripEnhanced);
                 assert.ok(/has the same codec but carries ads/.test(r.logs[0]), r.logs.join('|'));
             }
@@ -6628,7 +6639,7 @@ function sameCodecBackup() {
         check(file + ': any other outcome reloads onto AVC as without the flag', () => {
             for (const o of [{ byType: { embed: false } }, { backup: null, text: '#EXTM3U main' }, { byType: { site: true } }]) {
                 const r = decideRun(o);
-                assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer' }], JSON.stringify(o));
+                assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined }], JSON.stringify(o));
                 assert.ok(r.streamInfo.IsUsingModifiedM3U8 && r.streamInfo.LastPlayerReload > 0);
                 assert.ok(r.stripEnhanced, 'the outgoing enhanced playlist is stripped whole, as before');
                 assert.ok(/No same-codec backup/.test(r.logs[0]));
@@ -6737,12 +6748,12 @@ function earlyReleaseExperiments() {
         };
         check(file + ': a no-strip break from a committed backup skips its reload, tells the main thread, and says so', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'autoplay', AdSegmentsSeenThisBreak: true }, true);
-            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'autoplay' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', channelName: undefined, backup: 'autoplay' }]);
             assert.ok(r.logged.some((l) => l.includes('reload skipped (EarlyReleaseSkipReload)')) && !r.logged.some((l) => l.includes('reload follows')), r.logged.join('\n'));
         });
         check(file + ': a break that ended on main tells the main thread so, not the backup served before', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'site', AdSegmentsSeenThisBreak: true, endedOnMain: true }, true);
-            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'main' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'EarlyReleaseReloadSkipped', channelName: undefined, backup: 'main' }]);
             const fn = extractFunction(file, 'processM3U8');
             const cap = fn.indexOf('const endedOnMain = streamInfo.MainHeldForAdsAt > 0;');
             assert.ok(cap > 0 && cap < fn.lastIndexOf('streamInfo.MainHeldForAdsAt = 0;'), 'captured before the teardown zeroes it');
@@ -6751,7 +6762,7 @@ function earlyReleaseExperiments() {
         });
         check(file + ': without the skip the committed backup still gets its hard reload', () => {
             const r = noStrip({ IsUsingModifiedM3U8: false, LastCommittedBackupPlayerType: 'autoplay', AdSegmentsSeenThisBreak: true }, false);
-            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', kind: 'early' }]);
+            assert.deepStrictEqual(r.posted, [{ key: 'ReloadPlayer', channelName: undefined, kind: 'early' }]);
         });
         // The main-thread check, run as shipped.
         const check4s = (o) => {
@@ -6777,6 +6788,7 @@ function earlyReleaseExperiments() {
             frames += o.decoded === undefined ? 120 : o.decoded;
             if (o.hidden1 !== undefined) { hidden = o.hidden1; }
             if (o.otherReload) { state.lastReloadAt = 6; }
+            if (o.channelChange) { state.streamEpoch = 2; }
             timers.shift()[0]();
             // The gap seek's re-check, when there is one.
             const next = (after2, decoded2, otherReload2, swap) => {
@@ -6791,6 +6803,17 @@ function earlyReleaseExperiments() {
             return { logs: logs.join('\n'), reloads, delay, state, followUps, avChecks, timers, next, v, get allLogs() { return logs.join('\n'); } };
         };
         const gapped = { currentTime: 100.1, readyState: 1, buffered: { length: 2, start: (i) => [90, 126.47][i], end: (i) => [100.5, 150][i] } };
+        check(file + ': skipped-reload and nested gap checks do not reload a different channel', () => {
+            const stale = check4s({ after: gapped, decoded: 0, channelChange: true });
+            assert.strictEqual(stale.v.currentTime, 100.1);
+            assert.deepStrictEqual(stale.reloads, []);
+            assert.deepStrictEqual(stale.followUps, []);
+            assert.strictEqual(stale.timers.length, 0);
+            const nested = check4s({ after: gapped, decoded: 0 });
+            nested.next({ readyState: 1 }, 0, false, state => { state.streamEpoch = 3; });
+            assert.deepStrictEqual(nested.reloads, []);
+            assert.deepStrictEqual(nested.followUps, []);
+        });
         check(file + ': a stalled player in a buffer gap is seeked past instead of reloaded, and kept if it plays', () => {
             const r = check4s({ after: gapped, decoded: 0 });
             assert.deepStrictEqual(r.reloads, []);
@@ -7097,7 +7120,7 @@ function earlyAdRelease() {
                 }
                 const released = si.EarlyReleasedSources.size > 0;
                 assert.strictEqual(logs.filter((l) => /Early release \(EarlyAdRelease\)/.test(l)).length, released ? 1 : 0, name + ': logged once per break');
-                assert.deepStrictEqual(posted, released ? [{ key: 'EarlyAdRelease', source: 'main' }] : [], name);
+                assert.deepStrictEqual(posted, released ? [{ key: 'EarlyAdRelease', channelName: undefined, source: 'main' }] : [], name);
             }
         });
         check(file + ': the release is gated on the live marker until it first fires', () => {
@@ -9909,7 +9932,7 @@ function prerollOnlyGate() {
     }
 }
 
-asyncChecks.then(() => {
+asyncChecks.then(async () => {
     // Only helpers that were ported verbatim across all four files. Byte-identity is NOT the
     // invariant for the rest: CLAUDE.md describes the pairs as "same logic, different format",
     // the uBlock variants carry trimmed comments and log text, and the testing scripts are
@@ -10002,6 +10025,7 @@ asyncChecks.then(() => {
     bannerWriteGuard();
     bannerLiveUnknown();
     recoveryDiagnostics();
+    await channelChangeRecovery();
     breakDiagnostics();
     lastResortHold();
     earlyAdRelease();
@@ -10331,8 +10355,9 @@ function avOffsetLog() {
                 const pending = [];
                 if (v && !o.noRvfc) { v.requestVideoFrameCallback = (cb) => { pending.push(cb); }; }
                 const win = {};
-                const g = new Function('getPlayerVideoElement', 'isDocumentHidden', 'console', 'setTimeout', 'window', blocks[file] + '\nreturn { logAvOffset, tasAvCheck: window.tasAvCheck };')(
-                    () => v, () => hidden, { log: (m) => logs.push(m) }, (fn, ms) => timers.push([fn, ms]), win);
+                const state = { streamEpoch: 1 };
+                const g = new Function('getPlayerVideoElement', 'isDocumentHidden', 'console', 'setTimeout', 'window', 'playerBufferState', blocks[file] + '\nreturn { logAvOffset, tasAvCheck: window.tasAvCheck };')(
+                    () => v, () => hidden, { log: (m) => logs.push(m) }, (fn, ms) => timers.push([fn, ms]), win, state);
                 // Deliver n frames whose timestamps trail the playhead by lag (+ a little jitter).
                 const frames = (n, lag) => {
                     for (let i = 0; i < n && pending.length; i++) {
@@ -10340,7 +10365,7 @@ function avOffsetLog() {
                         pending.shift()(0, { mediaTime: v.currentTime - lag - (i % 3) * 0.004 });
                     }
                 };
-                return { g, logs, timers, frames, v, pending };
+                return { g, logs, timers, frames, v, pending, state };
             };
             let r = make();
             r.g.logAvOffset('t');
@@ -10356,6 +10381,11 @@ function avOffsetLog() {
             assert.ok(r.logs[0].includes('picture 0.50s ahead of the sound') || r.logs[0].includes('picture 0.49s ahead of the sound'), r.logs[0]);
             r = make(); r.g.logAvOffset('t'); r.frames(2, 0); r.timers[0][0]();
             assert.ok(r.logs[0].includes('only 2 frame(s) presented in 1.5s'), r.logs[0]);
+            r = make(); r.g.logAvOffset('t', 16000); r.state.streamEpoch++; r.timers[0][0]();
+            assert.strictEqual(r.pending.length, 0, 'old A/V follow-up must not sample the next channel');
+            assert.deepStrictEqual(r.logs, []);
+            r = make(); r.g.logAvOffset('t'); r.state.streamEpoch++; r.frames(12, 0); r.timers[0][0]();
+            assert.deepStrictEqual(r.logs, [], 'mid-measurement channel change invalidates the result');
             r = make(); r.g.logAvOffset('t', 16000);
             assert.deepStrictEqual([r.logs.length, r.pending.length, r.timers[0][1]], [0, 0, 16000], 'a delay defers the whole check');
             r.timers[0][0](); r.frames(12, 0);
@@ -10993,4 +11023,78 @@ function switchDiscontinuity() {
     check('release pair: no switch marking', () => {
         for (const f of VAFT.filter((x) => !/testing/.test(x))) { assert.ok(!read(f).includes('markSourceSwitch'), f); }
     });
+}
+
+async function channelChangeRecovery() {
+    console.log('--- channel changes isolate ad state and deferred recovery ---');
+    for (const file of VAFT) {
+        const src = read(file);
+        const announcements = [];
+        const hook = new Function('postMessage', 'AdSegmentCache', 'ForceAccessTokenPlayerType', 'console', '__realFetch',
+            'let fetch = __realFetch; let V2API;\n' + extractFunction(file, 'hookWorkerFetch') + '\nhookWorkerFetch(); return fetch;')(
+            m => announcements.push(m), new Map(), false, { log() {} }, async () => new Response('', { status: 503 }));
+        for (const name of ['yummy_2', 'yummy_2', 'yuvirei', 'slest']) {
+            await hook('https://usher.ttvnw.net/api/v2/channel/hls/' + name + '.m3u8?token=mock');
+        }
+        check(file + ': master requests announce the stream change once, not once per reload', () => {
+            assert.deepStrictEqual(announcements, ['yummy_2', 'yuvirei', 'slest'].map(channelName => ({ key: 'StreamChannel', channelName })));
+        });
+        check(file + ': leaving an active ad break resets state without treating it as a completed break', () => {
+            const state = { streamChannel: 'yummy_2', streamEpoch: 1, inAdBreak: true,
+                allBackupsAdLaden: true, adBreakSeenAt: 1000, adStallMs: 45100, adReloadMs: 45100,
+                adBreakEndedAt: 0, reloadSkippedAt: 99, wedgePrevInAdBreak: true, wedgeEvalsRemaining: 40,
+                gapJumpStuckTicks: 4, userPauseIntent: true };
+            let stripped = true;
+            const logs = [], banners = [];
+            const update = new Function('playerBufferState', 'console', 'updateAdblockBanner', 'stripState',
+                'let isActivelyStrippingAds = stripState;' + extractFunction(file, 'updateStreamChannel') +
+                '\nreturn { updateStreamChannel, stripping: () => isActivelyStrippingAds };')(
+                state, { log: (m) => logs.push(m) }, (m) => banners.push(m), stripped);
+            update.updateStreamChannel('yummy_2');
+            assert.strictEqual(state.streamEpoch, 1, 'same-channel reload preserves the break');
+            assert.strictEqual(state.inAdBreak, true);
+            assert.deepStrictEqual(banners, []);
+            update.updateStreamChannel('yuvirei');
+            assert.strictEqual(state.streamEpoch, 2);
+            for (const k of ['inAdBreak', 'allBackupsAdLaden', 'wedgePrevInAdBreak', 'userPauseIntent']) assert.strictEqual(state[k], false, k);
+            for (const k of ['adBreakSeenAt', 'adBreakEndedAt', 'adStallMs', 'adReloadMs', 'reloadSkippedAt', 'wedgeEvalsRemaining', 'gapJumpStuckTicks']) assert.strictEqual(state[k], 0, k);
+            assert.strictEqual(update.stripping(), false);
+            assert.deepStrictEqual(banners, [{ hasAds: false, isStrippingAdSegments: false }]);
+            assert.ok(logs[0].includes('Ad break interrupted by channel change'));
+            update.updateStreamChannel('yummy_2');
+            assert.strictEqual(state.streamEpoch, 3, 'returning to a channel cannot revalidate an old timer');
+            assert.strictEqual(logs.length, 1);
+            // Every ad banner/recovery message is scoped by the worker's channel, including early release.
+            const worker = extractFunction(file, 'processM3U8');
+            for (const key of ['UpdateAdBlockBanner', 'EarlyReleaseReloadSkipped', 'ReloadPlayer', 'PauseResumePlayer']) {
+                const matches = [...worker.matchAll(new RegExp("key: '" + key + "'[^\n]*", 'g'))];
+                assert.ok(matches.length > 0 && matches.every(m => m[0].includes('channelName: streamInfo.ChannelName')), key);
+            }
+            assert.ok(extractFunction(file, 'applyEarlyAdRelease').includes('channelName: streamInfo.ChannelName'));
+        });
+        check(file + ': late tagged messages from old channels and workers cannot update current playback', () => {
+            const start = src.indexOf("                    if (e.data.key === 'StreamChannel') {");
+            const end = src.indexOf("                    if (e.data.key == 'UpdateAdBlockBanner') {", start);
+            assert.ok(start > 0 && end > start);
+            const state = { streamChannel: 'yuvirei', streamEpoch: 2 };
+            const active = {}, old = {}, handled = [], changed = [];
+            const run = new Function('e', 'twitchWorkers', 'playerBufferState', 'updateStreamChannel', 'handled',
+                src.slice(start, end) + 'handled.push(e.data);');
+            const deliver = (from, key, channelName) => run.call(from, { data: { key, channelName } }, [active], state,
+                ch => { changed.push(ch); state.streamChannel = ch; }, handled);
+            deliver(old, 'StreamChannel', 'yummy_2');
+            deliver(old, 'UpdateAdBlockBanner', 'yuvirei');
+            deliver(active, 'UpdateAdBlockBanner', 'yummy_2');
+            deliver(active, 'EarlyReleaseReloadSkipped', 'yummy_2');
+            deliver(active, 'ReloadPlayer', 'yummy_2');
+            assert.deepStrictEqual(handled, []);
+            assert.deepStrictEqual(changed, []);
+            deliver(active, 'UpdateAdBlockBanner', 'yuvirei');
+            assert.strictEqual(handled.length, 1);
+            deliver(active, 'StreamChannel', 'slest');
+            assert.deepStrictEqual(changed, ['slest']);
+            deliver(active, 'UpdateAdBlockBanner', 'slest');
+            assert.strictEqual(handled.length, 2);
+        });
+    }
 }

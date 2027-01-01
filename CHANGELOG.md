@@ -1,5 +1,8 @@
 ## Unreleased
 
+### Fixed
+- **vaft 68.5.146 / vaft-testing 715.0.106 — ad-break state no longer carries across channel switches.** The worker announces the channel when it requests a master playlist; the main thread clears abandoned ad-break, hold, and stall-recovery state on a different channel. Late ad/recovery messages from the previous channel or worker are ignored, and pending early-release, skipped-reload, gap-seek and A/V outcome checks cannot act on or measure the next stream. Reloading the same channel keeps its existing break state. Regression coverage includes navigation during a break and during recovery.
+
 ### Added
 - **vaft-testing 715.0.105 — a log line testing whether replacement streams can be renumbered to fit the main stream.** When vaft refuses a replacement stream because its segment numbers are far from the main stream's, it holds the main stream and blanks the ad instead. On a page opened during a pre-roll that can happen on every later break, even when a clean replacement exists. Twitch numbers live segments in a second way that is the same in every session, and twizen-adblock renumbers its replacement streams by it. Testing now logs, once per stream type per break, where the refused stream would land if renumbered that way (`Numbering check: the site backup (…) renumbered by Twitch's live sequence, its newest segment #… would be #… against main's #… (in line; …)`). Nothing is served differently; the log is to show whether renumbering would line up before trying it.
 
