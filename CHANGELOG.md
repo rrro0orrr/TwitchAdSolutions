@@ -1,6 +1,9 @@
 ## Unreleased
 
 ### Fixed
+- **vaft 68.5.147 / vaft-testing 715.0.107 — repeated IVS worker crashes no longer retry the same dead player indefinitely.** Confirmed dead-worker recovery bypasses a misleading readyState/paused health check, ignores stale workers and channel changes, and can refresh a normal live-channel tab once if the prior hard reload left the same video at the same frozen playhead and a second WASM runtime crash confirms no activity. The tab refresh has a 10-minute sessionStorage cooldown and is skipped while paused by the user, offline, in an ad break, in PiP/fullscreen, editing a field, or outside the active live-channel route. Opt out with `twitchAdSolutions_disableIvsPageRecovery=true` in localStorage; the bounded player-only recovery remains.
+
+### Fixed
 - **vaft 68.5.146 / vaft-testing 715.0.106 — ad-break state no longer carries across channel switches.** The worker announces the channel when it requests a master playlist; the main thread clears abandoned ad-break, hold, and stall-recovery state on a different channel. Late ad/recovery messages from the previous channel or worker are ignored, and pending early-release, skipped-reload, gap-seek and A/V outcome checks cannot act on or measure the next stream. Reloading the same channel keeps its existing break state. Regression coverage includes navigation during a break and during recovery.
 
 ### Added
