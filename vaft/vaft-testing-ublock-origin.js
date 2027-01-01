@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 821;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 822;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -895,12 +895,13 @@ twitch-videoad.js text/javascript
                 // real instability at 3 in 60s regardless of what each watch decides.
                 let crashed = false;
                 this.addEventListener('error', (e) => {
-                    if (crashed) return;
+                    if (crashed || twitchWorkers[0] !== this) return;
                     crashed = true;
                     const now = Date.now();
                     const crashTimes = (playerBufferState.ivsCrashTimes = (playerBufferState.ivsCrashTimes || []).filter(t => now - t < 60000));
                     crashTimes.push(now);
                     const msg = (e && e.message) || 'unknown error';
+                    const wasmTrap = /runtimeerror|webassembly|wasm/i.test(msg);
                     // Time since our own last reload, on every line: a crash seconds after a
                     // player rebuild implicates the MediaSource teardown, one far from any reload
                     // implicates Amazon's WASM, and the two call for different fixes.
@@ -912,27 +913,46 @@ twitch-videoad.js text/javascript
                         // Re-arm even here, or the window can never expire for this worker and
                         // recovery would stay paused for the rest of the page load.
                         crashed = false;
-                        console.log('[AD DEBUG] IVS WASM worker error: ' + msg + when + ' — ' + crashTimes.length + ' in 60s; auto-recovery paused (Amazon IVS-side instability — reloading is not helping)');
+                        console.log('[AD DEBUG] IVS WASM worker error: ' + msg + when + ' — ' + crashTimes.length + ' in 60s; auto-recovery paused (repeated IVS instability - reloading is not helping)');
                         return;
                     }
                     const pollAtError = playerBufferState.lastWorkerPollAt || 0;
-                    let posAtError = -1;
-                    try { const v = getPlayerVideoElement(); if (v) { posAtError = v.currentTime; } } catch {}
+                    const streamEpoch = playerBufferState.streamEpoch, pathAtError = document.location.pathname;
+                    let videoAtError = null, posAtError = -1;
+                    try { videoAtError = getPlayerVideoElement(); if (videoAtError) { posAtError = videoAtError.currentTime; } } catch {}
                     console.log('[AD DEBUG] IVS WASM worker error: ' + msg + when + ' — watching 5s before deciding; an error is not necessarily fatal (' + crashTimes.length + '/3 in 60s)');
                     setTimeout(() => {
                         try {
+                            if (twitchWorkers[0] !== this || playerBufferState.streamEpoch !== streamEpoch || document.location.pathname !== pathAtError) { return; }
                             const polled = (playerBufferState.lastWorkerPollAt || 0) > pollAtError;
-                            let advanced = false;
-                            try { const v = getPlayerVideoElement(); advanced = !!(v && posAtError >= 0 && v.currentTime > posAtError + 0.5); } catch {}
+                            let video = null, advanced = false;
+                            try { video = getPlayerVideoElement(); advanced = !!(video && posAtError >= 0 && video.currentTime > posAtError + 0.5); } catch {}
+                            const replaced = !!(videoAtError && video && video !== videoAtError);
                             const reloadedSince = !!(playerBufferState.lastReloadAt && playerBufferState.lastReloadAt > now);
-                            if (polled || advanced || reloadedSince) {
+                            if (polled || advanced || replaced || reloadedSince) {
+                                if (advanced || replaced || reloadedSince) playerBufferState.ivsLastRecovery = null;
                                 console.log('[AD DEBUG] IVS WASM worker error — no reload needed ('
-                                    + (polled ? 'playlists still arriving' : advanced ? 'playhead still advancing' : 'a reload already fired')
+                                    + (polled ? 'playlists still arriving' : advanced ? 'playhead still advancing' : replaced ? 'video element replaced' : 'a reload already fired')
                                     + '); the worker kept working');
                                 return;
                             }
+                            if (playerBufferState.userPauseIntent || isOfflineNow()) { return; }
+                            const previous = playerBufferState.ivsLastRecovery;
+                            const position = video ? Number(video.currentTime) : NaN;
+                            // A resolved play() is not proof of recovery. The field failure repeated at the exact
+                            // same position and element after setSrc requested a hard reload; try a fresh runtime once.
+                            if (wasmTrap && previous?.wasmTrap && previous.epoch === streamEpoch && previous.reloadAt === playerBufferState.lastReloadAt && previous.video === video && video
+                                && Date.now() - previous.at < 60000 && Number.isFinite(position)
+                                && Math.abs(position - previous.position) <= 0.5 && Math.abs(position - posAtError) <= 0.5
+                                && tryIvsPageRecovery()) { return; }
                             console.log('[AD DEBUG] IVS WASM worker error — no playlist or playback activity for 5s; triggering hard reload to recover');
-                            doTwitchPlayerTask(false, true, 'early');
+                            const reloadAt = playerBufferState.lastReloadAt;
+                            // The five-second watch confirmed a dead player; a paused/readyState-3 element can
+                            // otherwise fool the ordinary reload health check. Still respect explicit pause intent.
+                            doTwitchPlayerTask(false, true, 'early', true, true);
+                            if (playerBufferState.lastReloadAt !== reloadAt) {
+                                playerBufferState.ivsLastRecovery = { epoch: streamEpoch, reloadAt: playerBufferState.lastReloadAt, wasmTrap, video, position, at: Date.now() };
+                            }
                         } catch (err) {
                             console.log('[AD DEBUG] Worker crash recovery failed: ' + err.message);
                         } finally {
@@ -4035,6 +4055,7 @@ twitch-videoad.js text/javascript
         streamEpoch: 0,// invalidates delayed recovery checks on navigation, including A -> B -> A
         stallFirstAt: 0,// When the current run of frozen stall-check ticks began (numSame went 0 -> 1); see PlayerBufferingMinStallMs
         ivsCrashTimes: [],// IVS WASM crash timestamps, 60s rolling window — survives reloads, unlike the per-worker `crashed` flag
+        ivsLastRecovery: null,// last confirmed crash reload; same frozen element and position permit one bounded page recovery
         gapJumpLastPosition: -1,// Playhead at the previous tick; -1 is the post-seek reset sentinel
         gapJumpStuckTicks: 0,// Consecutive ticks with no playhead advance, for the in-ad gap seek
         lastWorkerPollAt: 0,// Last UpdateAdBlockBanner from the worker — posted on every m3u8 poll, so it doubles as a 'playlists are still arriving' signal for isOfflineNow()
@@ -5124,6 +5145,29 @@ twitch-videoad.js text/javascript
             return 'decode state unreadable';
         }
     }
+    // Last resort for repeated confirmed IVS failure on a normal live-channel page.
+    // Persist a tab-local cooldown BEFORE refreshing so even a crash after reload cannot loop.
+    function tryIvsPageRecovery() {
+        try {
+            const channel = playerBufferState.streamChannel;
+            const loc = document.location;
+            if (!channel || playerBufferState.userPauseIntent || playerBufferState.inAdBreak
+                || navigator.onLine === false || document.pictureInPictureElement || document.fullscreenElement
+                || document.activeElement?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')
+                || localStorage.getItem('twitchAdSolutions_disableIvsPageRecovery') === 'true'
+                || !/^(www\.)?twitch\.tv$/i.test(loc.hostname)
+                || loc.pathname.replace(/\/$/, '').toLowerCase() !== '/' + channel.toLowerCase()) { return false; }
+            const key = 'twitchAdSolutions_lastIvsPageRecovery';
+            const now = Date.now(), last = Number(sessionStorage.getItem(key));
+            if (last > 0 && now - last < 600000) { return false; }
+            // If storage is blocked/unavailable, fail closed rather than risking a refresh loop.
+            sessionStorage.setItem(key, String(now));
+            if (sessionStorage.getItem(key) !== String(now)) { return false; }
+            console.log('[AD DEBUG] IVS WASM worker error - hard reload left the same video frozen; refreshing this tab once to rebuild the IVS runtime (10min cooldown)');
+            loc.reload();
+            return true;
+        } catch { return false; }
+    }
     // A channel change is not an ad-end event. Discard the abandoned break and its recovery window.
     function updateStreamChannel(channelName) {
         if (!channelName || channelName === playerBufferState.streamChannel) { return; }
@@ -5141,7 +5185,7 @@ twitch-videoad.js text/javascript
             adStallOnsetLogged: false, adStallEdges: 0, adBreakHeight: 0, adHeightChanges: 0,
             inAdNudges: 0, gapJumpLastPosition: -1, gapJumpStuckTicks: 0,
             reloadSkippedAt: 0, wedgePrevInAdBreak: false, wedgeEvalsRemaining: 0,
-            lastBackupSwitchAt: 0, loggedBannerNotLive: false,
+            lastBackupSwitchAt: 0, loggedBannerNotLive: false, ivsLastRecovery: null, ivsCrashTimes: [],
             hasStreamStarted: false, position: 0, numSame: 0, fixAttempts: 0,
             recoveryReloadUsed: false, userPauseIntent: false, loggedPauseIntent: false, positionBaselineStale: true
         });

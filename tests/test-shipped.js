@@ -9461,99 +9461,136 @@ function inAdGapSeek() {
 // sliced out and driven with stubs — including setTimeout, so the watch resolves deterministically.
 function ivsErrorHandling() {
     console.log('--- IVS WASM error handling ---');
-    const src = read(VAFT[0]);
-    const a = src.indexOf('                let crashed = false;');
-    const z = src.indexOf('}, 5000);', a);
-    const b = src.indexOf('                });', z) + '                });'.length;
-    const body = src.slice(a, b).replace('this.addEventListener', '__self.addEventListener');
-    check('ivs error: extracted the shipped handler', () => {
-        assert.ok(a !== -1 && z > a, 'handler body not found');
-        assert.ok(/watching 5s before deciding/.test(body), 'extraction missed the watch');
-    });
-    const harness = () => {
-        const logs = [];
-        let reloads = 0;
-        let pending = null;
-        let video = null;
-        const state = { lastReloadAt: 0, lastWorkerPollAt: 0, ivsCrashTimes: [] };
-        const ctl = {};
-        new Function('playerBufferState', 'doTwitchPlayerTask', 'console', 'setTimeout', 'getPlayerVideoElement', '__ctl',
-            'let __listener = null; const __self = { addEventListener: (t, fn) => { __listener = fn; } };\n'
-            + body + '\n__ctl.fire = (e) => __listener(e);'
-        )(state, () => { reloads++; }, { log: (m) => logs.push(m) }, (cb) => { pending = cb; }, () => video, ctl);
-        return {
-            state, logs, ctl,
-            get reloads() { return reloads; },
-            setVideo(v) { video = v; },
-            tick() { const cb = pending; pending = null; if (cb) cb(); return !!cb; },
-            get scheduled() { return pending !== null; },
+    for (const file of VAFT) {
+        const src = read(file);
+        const a = src.indexOf('                let crashed = false;');
+        const z = src.indexOf('}, 5000);', a);
+        const b = src.indexOf('                });', z) + '                });'.length;
+        const body = src.slice(a, b);
+        check(file + ': extracted the shipped IVS handler', () => {
+            assert.ok(a !== -1 && z > a && /watching 5s before deciding/.test(body));
+        });
+        const harness = (storage = new Map()) => {
+            const logs = [], reloads = [];
+            let pageReloads = 0, pending = null, video = null, listener = null, now = 1000000;
+            const state = { lastReloadAt: 0, lastWorkerPollAt: 0, ivsCrashTimes: [], ivsLastRecovery: null,
+                streamEpoch: 1, streamChannel: 'slest', userPauseIntent: false };
+            const worker = { addEventListener: (t, fn) => { listener = fn; } }, workers = [worker];
+            const prefs = new Map();
+            const key = 'twitchAdSolutions_lastIvsPageRecovery';
+            const doc = { location: { hostname: 'www.twitch.tv', pathname: '/slest',
+                reload: () => { assert.strictEqual(storage.get(key), String(now), 'cooldown must be persisted before refresh'); pageReloads++; } },
+                activeElement: { tagName: 'BODY' } };
+            const net = { onLine: true }, opts = { offline: false, noReload: false, storageBlocked: false };
+            const session = { getItem: k => storage.get(k) ?? null, setItem: (k,v) => {
+                if(opts.storageBlocked) throw Error('storage blocked'); storage.set(k,v);
+            } };
+            new Function('playerBufferState', 'doTwitchPlayerTask', 'console', 'setTimeout', 'getPlayerVideoElement',
+                'twitchWorkers', 'Date', 'document', 'navigator', 'localStorage', 'sessionStorage', 'isOfflineNow',
+                extractFunction(file, 'tryIvsPageRecovery') + '\n' + body
+            ).call(worker, state, (...args) => { reloads.push(args); if (!opts.noReload) state.lastReloadAt = now; },
+                { log: m => logs.push(m) }, cb => { pending = cb; }, () => video, workers, { now: () => now },
+                doc, net, { getItem: k => prefs.get(k) ?? null }, session, () => opts.offline);
+            return { state, logs, reloads, doc, net, opts, prefs, workers, storage, key,
+                fire: e => listener(e), setVideo: v => { video = v; },
+                advance: ms => { now += ms; }, get now() { return now; },
+                tick() { const cb = pending; pending = null; if (cb) { now += 5000; cb(); } return !!cb; },
+                get scheduled() { return pending !== null; }, get pageReloads() { return pageReloads; } };
         };
-    };
-    const E = { message: 'RuntimeError: index out of bounds' };
-
-    check('ivs error: a worker that keeps polling is left alone', () => {
-        const h = harness();
-        h.state.lastWorkerPollAt = 1000;
-        h.ctl.fire(E);
-        assert.ok(h.scheduled, 'no watch scheduled');
-        assert.strictEqual(h.reloads, 0, 'reloaded before watching');
-        h.state.lastWorkerPollAt = 3000;
-        h.tick();
-        assert.strictEqual(h.reloads, 0, 'interrupted a working stream');
-        assert.match(h.logs[1], /no reload needed \(playlists still arriving\)/);
-    });
-    check('ivs error: an advancing playhead with no polls is left alone', () => {
-        const h = harness();
-        h.setVideo({ currentTime: 10, dataset: {} });
-        h.ctl.fire(E);
-        h.setVideo({ currentTime: 12, dataset: {} });
-        h.tick();
-        assert.strictEqual(h.reloads, 0);
-        assert.match(h.logs[1], /playhead still advancing/);
-    });
-    check('ivs error: a reload fired by anything else counts as handled', () => {
-        const h = harness();
-        h.ctl.fire(E);
-        h.state.lastReloadAt = Date.now() + 10;
-        h.tick();
-        assert.strictEqual(h.reloads, 0);
-        assert.match(h.logs[1], /a reload already fired/);
-    });
-    check('ivs error: a worker quiet on every signal is reloaded', () => {
-        const h = harness();
-        h.ctl.fire(E);
-        h.tick();
-        assert.strictEqual(h.reloads, 1, 'a dead worker was not recovered');
-        assert.match(h.logs[1], /no playlist or playback activity for 5s/);
-    });
-    check('ivs error: one crash\'s burst of events yields one watch', () => {
-        const h = harness();
-        h.ctl.fire(E); h.ctl.fire(E); h.ctl.fire(E);
-        assert.strictEqual(h.state.ivsCrashTimes.length, 1, 'burst counted more than once');
-        h.tick();
-        assert.strictEqual(h.reloads, 1);
-        assert.strictEqual(h.tick(), false, 'more than one watch was scheduled');
-    });
-    check('ivs error: the latch re-arms, so a later real failure is still caught', () => {
-        // Without this the latch would stick for the life of the worker — and the hard reload does
-        // NOT replace the worker (same blob id across reloads in field logs), so one benign error
-        // would disable detection for the whole page load and cap the 60s window at one entry.
-        const h = harness();
-        h.state.lastWorkerPollAt = 1000;
-        h.ctl.fire(E);
-        h.state.lastWorkerPollAt = 3000;
-        h.tick();
-        h.ctl.fire(E);
-        assert.ok(h.scheduled, 'the second error was swallowed by the latch');
-        h.tick();
-        assert.strictEqual(h.reloads, 1, 'did not recover after re-arming');
-    });
-    check('ivs error: three in 60s pauses auto-recovery', () => {
-        const h = harness();
-        for (let i = 0; i < 3; i++) { h.ctl.fire(E); if (h.scheduled) h.tick(); }
-        assert.strictEqual(h.state.ivsCrashTimes.length, 3, 'crashes were not all counted');
-        assert.ok(h.logs.some((m) => /auto-recovery paused/.test(m)), 'the cap never engaged');
-    });
+        const E = { message: 'RuntimeError: index out of bounds' };
+        const frozen = () => ({ currentTime: 62.9, readyState: 3, paused: true });
+        const fail = h => { h.fire(E); assert.ok(h.scheduled, 'crash watch not scheduled'); h.tick(); };
+        check(file + ': IVS worker that keeps polling is left alone', () => {
+            const h = harness(); h.state.lastWorkerPollAt = 1000; h.fire(E);
+            assert.ok(h.scheduled); assert.strictEqual(h.reloads.length, 0);
+            h.state.lastWorkerPollAt = 3000; h.tick();
+            assert.strictEqual(h.reloads.length, 0);
+            assert.match(h.logs[1], /no reload needed \(playlists still arriving\)/);
+        });
+        check(file + ': advancing playhead or replaced video during watch is left alone', () => {
+            const h = harness(), v = frozen(); h.setVideo(v); h.fire(E); v.currentTime += 2; h.tick();
+            assert.strictEqual(h.reloads.length, 0); assert.match(h.logs[1], /playhead still advancing/);
+            h.fire(E); h.setVideo(frozen()); h.tick();
+            assert.strictEqual(h.reloads.length, 0); assert.match(h.logs[3], /video element replaced/);
+        });
+        check(file + ': reload already performed counts as handled', () => {
+            const h = harness(); h.fire(E); h.state.lastReloadAt = h.now + 10; h.tick();
+            assert.strictEqual(h.reloads.length, 0); assert.match(h.logs[1], /a reload already fired/);
+        });
+        check(file + ': confirmed dead worker forces a hard player reload despite readyState 3 and buffering pause', () => {
+            const h = harness(); h.setVideo(frozen()); fail(h);
+            assert.deepStrictEqual(h.reloads, [[false,true,'early',true,true]]);
+            assert.match(h.logs[1], /no playlist or playback activity for 5s/);
+            assert.strictEqual(h.state.ivsLastRecovery.position, 62.9);
+            assert.strictEqual(h.pageReloads, 0);
+        });
+        check(file + ': one burst yields one watch and the latch re-arms', () => {
+            const h = harness(); h.fire(E); h.fire(E); h.fire(E);
+            assert.strictEqual(h.state.ivsCrashTimes.length, 1); h.tick();
+            assert.strictEqual(h.reloads.length, 1); assert.strictEqual(h.tick(), false);
+            h.fire(E); assert.ok(h.scheduled); h.tick();
+            assert.strictEqual(h.reloads.length, 2);
+            h.fire(E); assert.strictEqual(h.scheduled, false);
+            assert.strictEqual(h.state.ivsCrashTimes.length, 3);
+            assert.ok(h.logs.some(m => /auto-recovery paused/.test(m)));
+        });
+        check(file + ': same frozen element and position after hard reload triggers one page rebuild', () => {
+            const h = harness(); const v = frozen(); h.setVideo(v); fail(h); h.advance(10000); fail(h);
+            assert.strictEqual(h.reloads.length, 1); assert.strictEqual(h.pageReloads, 1);
+            assert.ok(h.logs.some(m => /refreshing this tab once/.test(m)));
+            assert.ok(h.storage.has(h.key));
+        });
+        check(file + ': progress, replacement, or unrelated reload before second crash does not trigger page refresh', () => {
+            for (const change of [h => { const v = h.state.ivsLastRecovery.video; v.currentTime += 4; },
+                h => h.setVideo(frozen()), h => { h.state.lastReloadAt += 1000; }]) {
+                const h = harness(); h.setVideo(frozen()); fail(h); h.advance(10000); change(h); fail(h);
+                assert.strictEqual(h.pageReloads, 0); assert.strictEqual(h.reloads.length, 2);
+            }
+        });
+        check(file + ': generic worker errors cannot cause a full page rebuild', () => {
+            const h = harness(); h.setVideo(frozen()); h.fire({message:'network error'}); h.tick(); fail(h);
+            assert.strictEqual(h.pageReloads, 0); assert.strictEqual(h.reloads.length, 2);
+        });
+        check(file + ': route changed before master announcement cancels the crash watch', () => {
+            const h = harness(); h.setVideo(frozen()); h.fire(E); h.doc.location.pathname = '/elsewhere'; h.tick();
+            assert.strictEqual(h.reloads.length, 0); assert.strictEqual(h.pageReloads, 0);
+        });
+        check(file + ': stale worker error or channel switch during watch does not recover another stream', () => {
+            const h = harness(); h.setVideo(frozen()); h.fire(E); h.state.streamEpoch++; h.tick();
+            assert.strictEqual(h.reloads.length, 0); h.fire(E); assert.ok(h.scheduled);
+            h.workers[0] = {}; h.tick(); assert.strictEqual(h.reloads.length, 0);
+            h.fire(E); assert.strictEqual(h.scheduled, false);
+            assert.strictEqual(h.state.ivsCrashTimes.length, 2);
+        });
+        check(file + ': user pause and offline state suppress forced recovery', () => {
+            for (const block of [h => { h.state.userPauseIntent = true; }, h => { h.opts.offline = true; }]) {
+                const h = harness(); h.setVideo(frozen()); h.fire(E); block(h); h.tick();
+                assert.strictEqual(h.reloads.length, 0); assert.strictEqual(h.pageReloads, 0);
+            }
+        });
+        check(file + ': page refresh is skipped if the player-only reload never happened', () => {
+            const h = harness(); h.opts.noReload = true; h.setVideo(frozen()); fail(h); fail(h);
+            assert.strictEqual(h.state.ivsLastRecovery, null); assert.strictEqual(h.pageReloads, 0);
+        });
+        check(file + ': cooldown survives full page refresh, and permits another after ten minutes', () => {
+            const h = harness(); h.setVideo(frozen()); fail(h); fail(h); assert.strictEqual(h.pageReloads, 1);
+            const next = harness(h.storage); next.advance(20000); next.setVideo(frozen()); fail(next); fail(next);
+            assert.strictEqual(next.pageReloads, 0); assert.strictEqual(next.reloads.length, 2);
+            const later = harness(h.storage); later.advance(610000); later.setVideo(frozen()); fail(later); fail(later);
+            assert.strictEqual(later.pageReloads, 1);
+        });
+        check(file + ': refresh guard preserves ad break, route, viewer session, and edit state', () => {
+            const blocks = [h => { h.state.inAdBreak = true; }, h => { h.net.onLine = false; },
+                h => { h.doc.location.pathname = '/elsewhere'; }, h => { h.doc.location.hostname = 'player.twitch.tv'; },
+                h => { h.doc.pictureInPictureElement = {}; }, h => { h.doc.fullscreenElement = {}; },
+                h => { h.doc.activeElement = { tagName: 'TEXTAREA' }; }, h => { h.doc.activeElement = { isContentEditable: true }; },
+                h => h.prefs.set('twitchAdSolutions_disableIvsPageRecovery','true'), h => { h.opts.storageBlocked = true; }];
+            for (const block of blocks) {
+                const h = harness(); h.setVideo(frozen()); fail(h); block(h); fail(h);
+                assert.strictEqual(h.pageReloads, 0); assert.strictEqual(h.reloads.length, 2);
+            }
+        });
+    }
 }
 
 // ============================================================
@@ -10881,7 +10918,7 @@ function stoppedPlayerReload() {
                 assert.ok(dt.startsWith('    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, forceReload, stoppedPlayer) {'));
                 assert.ok(/if \(wasPaused\) \{[\s\S]*?if \(playerBufferState\.userPauseIntent\) \{[\s\S]*?return;\n {12}\}\n[\s\S]*?if \(!stoppedPlayer\) \{/.test(dt),
                     'only the stopped-player reload goes ahead on a paused player, after the viewer-pause check');
-                assert.strictEqual((src.match(/doTwitchPlayerTask\([^)]*, true, true\)/g) || []).length, 2, 'only checkStoppedAfterStallFix and checkPlayerErrorScreen pass stoppedPlayer');
+                assert.strictEqual((src.match(/doTwitchPlayerTask\([^)]*, true, true\)/g) || []).length, 3, 'only checkStoppedAfterStallFix, checkPlayerErrorScreen, and the confirmed IVS crash watch pass stoppedPlayer');
                 for (const fn of ['checkStoppedAfterStallFix', 'checkPlayerErrorScreen']) { assert.ok(extractFunction(file, fn).includes('doTwitchPlayerTask(false, true, \'early\', true, true);'), fn); }
             }
         });
